@@ -1,87 +1,75 @@
 # GraphicSpot (`gsp`)
 
-**A tiny, zero-allocation, display-list graphics core and compositor for bare-metal MCUs, native pixel-format OSDs, and zero-byte-change Remote GPU offload.**
+**A pure, zero-allocation display-list graphics ABI, serializable wire protocol, and single reference CPU implementation—completely decoupled from hardware capabilities, resolutions, color spaces, and GPUs.**
 
 ```
-              App / UI / KMOD (Zero pixel-format knowledge!)
+              App / UI / KMOD  (#include <gsp/gsp.h> ONLY)
               ┌────────────────────────────────────────────┐
-              │  Logical Q12.4 coords + 0xAARRGGBB colors  │
-              │  8 orthogonal opcodes -> gsp_enc_t         │
+              │  Logical Q12.4 + sRGB 0xAARRGGBB           │
+              │  Semantic UTF-8 text (font_id + size_q4)   │
               └─────────────────────┬──────────────────────┘
-                                    │ 4-byte aligned, pointer-free Display List
                                     ▼
-                        ┌───────────────────────┐
-                        │   gsp_wm Compositor   │
-                        │ Surfaces / Z / Cache  │
-                        └───────────┬───────────┘
-                   Swap ONLY gsp_backend_t (0 app changes!)
-          ┌─────────────────────────┼──────────────────────────┐
-          ▼                         ▼                          ▼
-  ┌───────────────┐        ┌────────────────┐        ┌───────────────────┐
-  │ Native MCU SW │        │ Planar OSD SW  │        │ Remote GPU Wire   │
-  │ ARGB8888 /    │        │ Y6+UV44+A2     │        │ CRC16 + MTU chunk │
-  │ RGB565        │        │ (0 ARGB strip) │        │ + NACK / Carousel │
-  └───────────────┘        └────────────────┘        └─────────┬─────────┘
-                                                               │ UART / BLE / UDP / VBI
-                                                               ▼
-                                                     ┌───────────────────┐
-                                                     │ Ground Station /  │
-                                                     │ PC 1080p/4K GPU   │
-                                                     │ (Cairo / OpenGL)  │
-                                                     └───────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    GraphicSpot Library (0 external deps)                │
+│                                                                         │
+│  [1] gsp_core   : 8-op IR + canonical gsp_dl_iter_t + encoder +         │
+│                   Scene/Dirty/Tee + gsp_driver_t                        │
+│  [2] gsp_wire   : CRC16 + MTU chunking + FRAME_SYNC surface gen sync +  │
+│                   user-supplied RX Arena (TX & RX cleanly decoupled)    │
+│  [3] gsp_sw     : ONE Reference CPU Implementation (0 __divdi3) ->      │
+│                   4-fn gsp_sink_t + MONO1/A4/SDF8 gsp_font_prov_t       │
+└───────────────────────────────────┬─────────────────────────────────────┘
+                                    │  Strict boundary (outside library!)
+        ┌───────────────────────────┼───────────────────────────┐
+        ▼                           ▼                           ▼
+  Platform Pixel Sinks       Platform GPU Consumers      Platform Transports
+  (RGB565 / 1-bit OLED /     (Cairo / GLES3 / Vulkan /   (UDP / UART / BLE /
+   Y6+UV44+A2 / E-Ink)        DMA2D / Canvas2D)           SPI / VBI / PMP)
 ```
 
-## Highlights
+## Design Principles
 
-- **Pure Freestanding C99/C11 Core**: Zero `malloc`, zero `libm`, zero soft-float in the rasterizer hot path, zero external dependencies.
-- **8 Orthogonal Display-List Opcodes** (`docs/SPEC_v0.1.md`):
-  `STATE`, `RRECT`, `ARC`, `POLY` (with optional HUD halo), `TRIS` (flat + Gouraud), `TEXT` (deterministic metrics + outline), `BLIT` (textures/atlases), `CALL` (cached static sub-lists, max depth 2).
-- **Zero Intermediate `ARGB8888` Buffer Tax**: Software rasterizer translates `0xAARRGGBB` once per command via `gsp_target_ops_t` and writes directly into `RGB565`, `ARGB8888`, or subsampled `Y6+UV44+A2`.
-- **Self-Healing Remote GPU Protocol**: CRC-16/CCITT framing, arbitrary MTU chunking (down to 64 B radio/UART frames), `RES_NACK` instant recovery on bidirectional links, and round-robin resource carouseling on unidirectional links.
+- **Core Knows Nothing About Hardware**: `gsp_core` contains zero pixel formats, zero framebuffers, zero font bitmaps, zero OS/socket code, and zero heap allocations.
+- **Single Canonical Command Walker**: `gsp_dl_iter_t` validates and unpacks all 8 opcodes once; validators, CPU reference, wire RX, and external GPU backends all share the exact same decoder.
+- **Resolution-Independent Typography**: `OP_TEXT` carries UTF-8 text, semantic `font_id` (`UI / MONO / HUD_BOLD / COMPACT` or custom), logical `size_q4`, and anchor alignment. `gsp_sw` accepts `MONO1` (1-bit), `A4` (4-bit AA), and `SDF8` (scalable signed distance field with free halo outline) glyphs via `gsp_font_prov_t`.
+- **One Reference CPU Implementation**: `gsp_sw` serves both as the specification's golden reference and as a ready-to-use fallback for GPU-less MCUs—pure fixed-point/integer math with zero `__divdi3` / soft-float on 32-bit targets.
+- **No Platform Zoo in `src/`**: Hardware-specific pixel sinks (`RGB565`, `mono1` OLED, `Y6+UV44+A2`) and PC vector/window backends (`Cairo`, `X11`) live strictly in `examples/adapters/` as thin (~70–350 line) consumer examples.
 
-## Measured Footprint & Wire Bandwidth (v0.1)
+## Measured Footprint (v0.2, `-Os -Wall -Wextra -Werror`)
 
-Measured with `-Os -Wall -Wextra -Werror` (0 `malloc`, 0 `libm`, 0 soft-float, 0 static `.data`/`.bss`):
+Zero `malloc`, zero `libm`, zero soft-float, zero `__divdi3`/`__udivdi3`, zero static `.data`/`.bss`:
 
-| Component | RV32IMFC (`riscv-wch-elf-gcc`) | ARM Cortex-M4 (`arm-none-eabi-gcc`) |
-|---|---:|---:|
-| Display-List Encoder (`gsp_enc`) | 2,752 B | 2,278 B |
-| Compositor + Built-in Fonts (`gsp_wm` + `gsp_font`) | 2,453 B | 2,137 B |
-| Fixed-Point SDF/Scanline Rasterizer (`gsp_sw_raster`) | 10,552 B | 8,658 B |
-| Planar `Y6+UV44+A2` Native Target (`gsp_target_y6uv44a2`) | 2,702 B | 1,602 B |
-| Remote GPU TX + CRC16 (`gsp_remote_tx` + `gsp_crc16`) | 2,042 B | 1,664 B |
-| Remote GPU RX (`gsp_remote_rx`) | 2,046 B | 1,672 B |
-| **Total (entire library)** | **22,547 B** | **18,011 B** |
-
-FPV Tactical HUD (`examples/fpv_hud`, 50 Hz horizon + compass + tapes + 7 glass cards + arc gauge + sparkline, MTU=256 B):
-- Static chrome cache (`OP_CALL id=1`): **272 B** (uploaded once)
-- 50 Hz vector-only wire frame (4 of 5 frames): **2,052 B**
-- 10 Hz vector + telemetry cards frame (1 of 5 frames): **2,720 B**
-- Sustained 50 Hz wire average: **2.2 KB/frame (~878 kbps)** — fits 1 Mbps UART / BLE / UDP / Wi-Fi telemetry while rendering 1920×1080 vector OSD remotely with zero app changes.
+| Module | Files | RV32IMFC (`riscv-wch-elf-gcc`) | ARM Cortex-M4 (`arm-none-eabi-gcc`) |
+|---|---|---:|---:|
+| **Core ABI** (`libgsp_core`) | `gsp_ir` + `gsp_enc` + `gsp_scene` | **5,668 B** (`gsp_enc` alone: `2,396 B`) | **4,856 B** |
+| **Wire TX** (`libgsp_wire_tx`) | `gsp_crc16` + `gsp_wire_tx` | **2,194 B** | **1,762 B** |
+| **Wire RX** (`libgsp_wire_rx`) | `gsp_crc16` + `gsp_wire_rx` (`sizeof = 2,576 B`) | **1,988 B** | **1,748 B** |
+| **Reference CPU** (`libgsp_sw`) | `gsp_sw_rast` (MONO1/A4/SDF8 + ARGB8888) + `gsp_font_ref` | **11,519 B** | **10,193 B** |
+| **Total (entire library)** | **8 `.c` files** | **21,239 B** | **18,459 B** |
 
 ## Quickstart
 
 ```bash
-make test    # Build core library and run unit tests
-make demo    # Render identical fpv_hud_app.o across H415 Y6+UV44+A2, RGB565, 2x SW & Remote 1080p
-make size    # Inspect compiled object code sizes
+make test    # Build pure library modules and run unit test suite
+make demo    # Run unmodified fpv_hud_app.o across RGB565, 1-bit OLED, 2x SW & Tee(H415 + Remote 1080p)
+make size    # Inspect compiled object footprint
 ```
 
 ### Live UDP Remote GPU Stream
 
-Terminal 1 (Ground Station 1080p receiver):
+Terminal 1 (Ground Station receiver):
 ```bash
 ./build/demo_udp_viewer --port 7239 --width 1280 --height 720
 ```
 
-Terminal 2 (Simulated embedded 50 Hz HUD transmitter):
+Terminal 2 (Minimal TX-only sender — links only `gsp_core + gsp_wire_tx`, 0 rasterizer):
 ```bash
 ./build/demo_udp_tx 127.0.0.1 7239
 ```
 
 ## Specification
 
-See [docs/SPEC_v0.1.md](docs/SPEC_v0.1.md) for the binary wire ABI, fixed-point coordinate conventions, and remote framing protocol.
+See [docs/SPEC_v0.2.md](docs/SPEC_v0.2.md).
 
 ## License
 

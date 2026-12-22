@@ -1,13 +1,13 @@
 #ifndef GSP_ENC_H
 #define GSP_ENC_H
 
-#include "gsp_wire.h"
+#include "ir.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Zero-allocation, freestanding Display-List encoder. */
+/* Zero-allocation, freestanding Display-List encoder (usable standalone in U-mode/KMOD). */
 typedef struct {
     uint8_t *buf;
     uint32_t cap;
@@ -21,9 +21,6 @@ void gsp_enc_reset(gsp_enc_t *e);
 
 static inline uint32_t gsp_enc_len(const gsp_enc_t *e)      { return e->len; }
 static inline bool     gsp_enc_overflow(const gsp_enc_t *e) { return e->overflow; }
-
-/* O(N) strict bounds & alignment validator (safe for PMP / untrusted wire input). */
-gsp_err_t gsp_dl_validate(const void *dl_buf, uint32_t dl_len);
 
 /* OP_STATE */
 gsp_err_t gsp_enc_state(gsp_enc_t *e, const gsp_rect_t *clip,
@@ -67,19 +64,20 @@ gsp_err_t gsp_enc_tris_flat(gsp_enc_t *e, uint8_t mode, const gsp_pt_t *pts,
 gsp_err_t gsp_enc_tris_vtx(gsp_enc_t *e, uint8_t mode, const gsp_vtx_t *vtx,
                            uint16_t count);
 
-/* OP_TEXT */
-gsp_err_t gsp_enc_text(gsp_enc_t *e, uint16_t font_id, gsp_fx_t x, gsp_fx_t y,
-                       const char *utf8, uint16_t len, gsp_color_t col,
-                       gsp_align_h_t ah, gsp_align_v_t av);
-gsp_err_t gsp_enc_text_outline(gsp_enc_t *e, uint16_t font_id, gsp_fx_t x, gsp_fx_t y,
-                               const char *utf8, uint16_t len,
+/* OP_TEXT (logical size_q4 + semantic font_id + UTF-8) */
+gsp_err_t gsp_enc_text(gsp_enc_t *e, uint16_t font_id, gsp_fx_t size_q4,
+                       gsp_fx_t x, gsp_fx_t y, const char *utf8, uint16_t len,
+                       gsp_color_t col, gsp_align_h_t ah, gsp_align_v_t av);
+gsp_err_t gsp_enc_text_outline(gsp_enc_t *e, uint16_t font_id, gsp_fx_t size_q4,
+                               gsp_fx_t x, gsp_fx_t y, const char *utf8, uint16_t len,
                                gsp_color_t col, gsp_color_t outline_col,
                                gsp_align_h_t ah, gsp_align_v_t av);
-gsp_err_t gsp_enc_text_cstr(gsp_enc_t *e, uint16_t font_id, gsp_fx_t x, gsp_fx_t y,
-                            const char *cstr, gsp_color_t col,
-                            gsp_align_h_t ah, gsp_align_v_t av);
-gsp_err_t gsp_enc_text_cstr_outline(gsp_enc_t *e, uint16_t font_id, gsp_fx_t x, gsp_fx_t y,
-                                    const char *cstr, gsp_color_t col, gsp_color_t outline_col,
+gsp_err_t gsp_enc_text_cstr(gsp_enc_t *e, uint16_t font_id, gsp_fx_t size_q4,
+                            gsp_fx_t x, gsp_fx_t y, const char *cstr,
+                            gsp_color_t col, gsp_align_h_t ah, gsp_align_v_t av);
+gsp_err_t gsp_enc_text_cstr_outline(gsp_enc_t *e, uint16_t font_id, gsp_fx_t size_q4,
+                                    gsp_fx_t x, gsp_fx_t y, const char *cstr,
+                                    gsp_color_t col, gsp_color_t outline_col,
                                     gsp_align_h_t ah, gsp_align_v_t av);
 
 /* OP_BLIT */

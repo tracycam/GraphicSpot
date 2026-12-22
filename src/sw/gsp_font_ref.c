@@ -1,15 +1,10 @@
-#include "gsp/gsp_wm.h"
+#include "gsp/sw.h"
 
 /*
- * Original MIT-licensed 5x7 crisp pixel bitmap font (ASCII 32..126, 95 glyphs = 665 B).
- * Each glyph is 7 rows top->bottom; bits [7..3] encode columns 0..4 (MSB = leftmost pixel).
- *
- * Three deterministic built-in fonts derive from this compact ROM table:
- *   GSP_FONT_5X7   (0): 6x8  cell (scale 1, normal)  - crisp compact OSD labels & ticks
- *   GSP_FONT_8X12  (1): 8x12 cell (scale 1, bold+pad) - clean readable UI & mid telemetry
- *   GSP_FONT_12X16 (2): 12x16 cell (scale 2, normal) - bold primary HUD digits (15.8V, 84)
+ * Built-in 665 B MIT-licensed 5x7 MONO1 reference font provider (ASCII 32..126).
+ * Lives strictly in gsp_sw (NOT in gsp_core) as the default zero-config fallback.
  */
-static const uint8_t k_font_5x7_rows[95 * 7] = {
+static const uint8_t k_ref_5x7[95 * 7] = {
     /* 0x20 ' ' */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     /* 0x21 '!' */ 0x20,0x20,0x20,0x20,0x20,0x00,0x20,
     /* 0x22 '"' */ 0x50,0x50,0x50,0x00,0x00,0x00,0x00,
@@ -107,47 +102,31 @@ static const uint8_t k_font_5x7_rows[95 * 7] = {
     /* 0x7E '~' */ 0x00,0x00,0x50,0xA8,0x00,0x00,0x00,
 };
 
-/* Crisp 7x9 medium pixel font (ASCII 32..126, 95 glyphs = 855 B; bits [7..1] = cols 0..6)
- * Gives clean 8x12 UI readability without blocky 2x scaling on 512x288 displays. */
-static const gsp_font_t k_fonts[3] = {
-    /* 0: GSP_FONT_5X7 (6x8 cell) */
-    { 5u, 7u,  6u,  8u, 1u, 32u, 126u, 0u, k_font_5x7_rows },
-    /* 1: GSP_FONT_8X12 (8x10 bold cell) */
-    { 5u, 7u,  8u, 10u, 1u, 32u, 126u, 1u, k_font_5x7_rows },
-    /* 2: GSP_FONT_12X16 (12x16 cell, 2x crisp HUD numerals/titles) */
-    { 5u, 7u, 12u, 16u, 2u, 32u, 126u, 0u, k_font_5x7_rows },
-};
-
-const gsp_font_t *gsp_builtin_font(uint16_t font_id)
+static bool ref_get_glyph(const gsp_font_prov_t *fp, uint16_t font_id, int32_t phys_em_q4,
+                          uint32_t cp, gsp_glyph_t *out, uint16_t *out_em_px)
 {
-    if (font_id < 3u) return &k_fonts[font_id];
-    return &k_fonts[0];
+    (void)fp;
+    if (cp < 32u || cp > 126u) cp = (uint32_t)'?';
+    bool bold = (font_id == GSP_FONT_HUD_BOLD && phys_em_q4 < GSP_PX(12)) ||
+                (font_id == GSP_FONT_MONO && phys_em_q4 >= GSP_PX(9) && phys_em_q4 < GSP_PX(12));
+
+    out->fmt        = GSP_GLYPH_MONO1;
+    out->w          = 5u;
+    out->h          = 7u;
+    out->bearing_x  = 0;
+    out->bearing_y  = 0;
+    out->advance_x  = bold ? 7u : 6u;
+    out->bold       = bold ? 1u : 0u;
+    out->sdf_spread = 0u;
+    out->stride     = 1u;
+    out->data       = k_ref_5x7 + (cp - 32u) * 7u;
+    if (out_em_px) *out_em_px = 7u;
+    return true;
 }
 
-void gsp_font_measure(const gsp_font_t *f, const char *utf8, uint32_t len,
-                      int32_t *out_w, int32_t *out_h)
+static const gsp_font_prov_t k_ref_prov = { NULL, ref_get_glyph };
+
+const gsp_font_prov_t *gsp_font_ref_provider(void)
 {
-    if (!f) f = &k_fonts[0];
-    int32_t max_w = 0;
-    int32_t cur_w = 0;
-    int32_t lines = 1;
-    for (uint32_t i = 0; i < len; i++) {
-        char ch = utf8[i];
-        if (ch == '\n') {
-            if (cur_w > max_w) max_w = cur_w;
-            cur_w = 0;
-            lines++;
-        } else {
-            cur_w += (int32_t)f->advance_x;
-        }
-    }
-    if (cur_w > max_w) max_w = cur_w;
-    if (max_w > 0) {
-        int32_t glyph_vis = (int32_t)f->glyph_w * (int32_t)f->scale + (f->bold ? (int32_t)f->scale : 0);
-        int32_t trail = (int32_t)f->advance_x - glyph_vis;
-        if (trail > 0) max_w -= trail;
-    }
-    if (out_w) *out_w = max_w;
-    if (out_h) *out_h = lines * (int32_t)f->line_h -
-                        ((int32_t)f->line_h - (int32_t)f->glyph_h * (int32_t)f->scale);
+    return &k_ref_prov;
 }

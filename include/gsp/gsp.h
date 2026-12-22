@@ -1,9 +1,10 @@
 #ifndef GSP_H
 #define GSP_H
 
-#include "gsp_types.h"
-#include "gsp_wire.h"
-#include "gsp_enc.h"
-#include "gsp_wm.h"
+/* Single entry header for applications & UI libraries (zero hardware/pixel/GPU deps). */
+#include "types.h"
+#include "ir.h"
+#include "enc.h"
+#include "scene.h"
 
 #endif /* GSP_H */

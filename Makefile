@@ -16,8 +16,12 @@ demo: build
 	@./$(BUILD_DIR)/demo_multi_target $(BUILD_DIR)/out
 
 size: build
-	@echo "=== GraphicSpot Core Object Footprint (x86_64 -O2; RV32C/Thumb2 is ~25-35% smaller) ==="
-	@size $(BUILD_DIR)/CMakeFiles/gsp.dir/src/*.o $(BUILD_DIR)/CMakeFiles/gsp.dir/src/targets/*.o
+	@echo "=== GraphicSpot v0.2 Library Object Footprint (host x86_64 -O2) ==="
+	@size $(BUILD_DIR)/CMakeFiles/gsp_core.dir/src/core/*.o \
+	      $(BUILD_DIR)/CMakeFiles/gsp_crc16.dir/src/wire/*.o \
+	      $(BUILD_DIR)/CMakeFiles/gsp_wire_tx.dir/src/wire/*.o \
+	      $(BUILD_DIR)/CMakeFiles/gsp_wire_rx.dir/src/wire/*.o \
+	      $(BUILD_DIR)/CMakeFiles/gsp_sw.dir/src/sw/*.o
 
 clean:
 	@rm -rf $(BUILD_DIR)
