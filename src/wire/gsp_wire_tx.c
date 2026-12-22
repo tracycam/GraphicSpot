@@ -1,19 +1,16 @@
 #include "gsp/wire.h"
 #include <string.h>
 
-#define GSP_TX_MAX_PKT  1472u /* Standard Ethernet UDP safe payload */
-
 static gsp_err_t send_pkt(gsp_wire_tx_t *tx, uint8_t msg_type, uint8_t flags,
                           uint32_t frame_id,
                           const void *sub_hdr, uint32_t sub_len,
                           const void *data, uint32_t data_len)
 {
-    if (!tx || !tx->write_fn) return GSP_ERR_INVAL;
+    if (!tx || !tx->write_fn || !tx->pkt_buf) return GSP_ERR_INVAL;
     uint32_t payload_len = sub_len + data_len;
     uint32_t total_len   = sizeof(gsp_pkt_hdr_t) + payload_len;
-    if (total_len > tx->mtu || total_len > GSP_TX_MAX_PKT) return GSP_ERR_OVERFLOW;
+    if (total_len > tx->mtu) return GSP_ERR_OVERFLOW;
 
-    uint8_t pkt[GSP_TX_MAX_PKT];
     gsp_pkt_hdr_t hdr;
     hdr.magic       = GSP_WIRE_MAGIC;
     hdr.msg_type    = msg_type;
@@ -23,6 +20,7 @@ static gsp_err_t send_pkt(gsp_wire_tx_t *tx, uint8_t msg_type, uint8_t flags,
     hdr.crc16       = 0u;
     hdr.frame_id    = frame_id;
 
+    uint8_t *pkt = tx->pkt_buf; /* caller-owned buffer: 0 bytes on stack! */
     memcpy(pkt, &hdr, sizeof(hdr));
     if (sub_len > 0u)  memcpy(pkt + sizeof(hdr), sub_hdr, sub_len);
     if (data_len > 0u) memcpy(pkt + sizeof(hdr) + sub_len, data, data_len);
@@ -38,23 +36,6 @@ static gsp_err_t send_pkt(gsp_wire_tx_t *tx, uint8_t msg_type, uint8_t flags,
     tx->total_bytes += total_len;
     tx->total_pkts++;
     return GSP_OK;
-}
-
-static gsp_err_t send_surface_cfg(gsp_wire_tx_t *tx, const gsp_scene_t *sc,
-                                  const gsp_surface_t *s, uint32_t frame_id, uint8_t flags)
-{
-    gsp_msg_surface_cfg_t cfg;
-    cfg.surface_id = s->surface_id;
-    cfg.z_order    = s->z_order;
-    cfg.visible    = s->visible ? 1u : 0u;
-    cfg.rsv[0] = cfg.rsv[1] = cfg.rsv[2] = 0u;
-    cfg.x          = s->bounds.x;
-    cfg.y          = s->bounds.y;
-    cfg.w          = s->bounds.w;
-    cfg.h          = s->bounds.h;
-    cfg.logical_w  = sc ? sc->canvas_w : 0u;
-    cfg.logical_h  = sc ? sc->canvas_h : 0u;
-    return send_pkt(tx, GSP_MSG_SURFACE_CFG, flags, frame_id, &cfg, sizeof(cfg), NULL, 0u);
 }
 
 static gsp_err_t send_cache_dl(gsp_wire_tx_t *tx, const gsp_cache_entry_t *c,
@@ -115,14 +96,15 @@ static gsp_err_t send_surface_dl(gsp_wire_tx_t *tx, const gsp_surface_t *s,
     return GSP_OK;
 }
 
+/* Unidirectional self-healing carousel: cycles visible surfaces, caches, and textures. */
 static void send_carousel_step(gsp_wire_tx_t *tx, const gsp_scene_t *sc, uint32_t frame_id)
 {
     uint32_t total = GSP_MAX_SURFACES + GSP_MAX_CACHE_DLS + GSP_MAX_TEXTURES;
     for (uint32_t tries = 0; tries < total; tries++) {
         uint32_t idx = (tx->carousel_cursor++) % total;
         if (idx < GSP_MAX_SURFACES) {
-            if (sc->surfaces[idx].used) {
-                send_surface_cfg(tx, sc, &sc->surfaces[idx], frame_id, 0u);
+            if (sc->surfaces[idx].used && sc->surfaces[idx].visible && sc->surfaces[idx].gen > 0u) {
+                send_surface_dl(tx, &sc->surfaces[idx], frame_id, 0u);
                 return;
             }
         } else if (idx < GSP_MAX_SURFACES + GSP_MAX_CACHE_DLS) {
@@ -162,12 +144,6 @@ static gsp_err_t tx_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
                 if (err != GSP_OK) return err;
             }
         }
-        for (uint32_t i = 0; i < GSP_MAX_SURFACES; i++) {
-            if (sc->surfaces[i].used) {
-                gsp_err_t err = send_surface_cfg(tx, sc, &sc->surfaces[i], frame_id, GSP_PKT_FLAG_KEYFRAME);
-                if (err != GSP_OK) return err;
-            }
-        }
     } else if (tx->carousel_period > 0u && (frame_id % tx->carousel_period) == 0u) {
         send_carousel_step(tx, sc, frame_id);
     }
@@ -179,6 +155,7 @@ static gsp_err_t tx_render_surface(gsp_driver_t *drv, const gsp_scene_t *sc,
 {
     (void)dirty_rect;
     gsp_wire_tx_t *tx = (gsp_wire_tx_t *)drv->user;
+    if (surf->gen == 0u) return GSP_OK;
     if (tx->only_dirty_surfaces && !surf->dirty && !tx->keyframe_pending) {
         return GSP_OK;
     }
@@ -189,12 +166,20 @@ static gsp_err_t tx_render_surface(gsp_driver_t *drv, const gsp_scene_t *sc,
 static gsp_err_t tx_end_frame(gsp_driver_t *drv, const gsp_scene_t *sc, uint32_t frame_id)
 {
     gsp_wire_tx_t *tx = (gsp_wire_tx_t *)drv->user;
-    gsp_surf_gen_t gens[GSP_MAX_SURFACES];
+    gsp_sync_surf_t surfs[GSP_MAX_SURFACES];
     uint16_t vis = 0u;
+
     for (uint32_t i = 0; i < GSP_MAX_SURFACES; i++) {
-        if (sc->surfaces[i].used && sc->surfaces[i].visible) {
-            gens[vis].surface_id = sc->surfaces[i].surface_id;
-            gens[vis].gen        = sc->surfaces[i].gen;
+        const gsp_surface_t *s = &sc->surfaces[i];
+        if (s->used && s->visible) {
+            surfs[vis].surface_id = s->surface_id;
+            surfs[vis].gen        = s->gen;
+            surfs[vis].z_order    = s->z_order;
+            surfs[vis].rsv        = 0u;
+            surfs[vis].x          = s->bounds.x;
+            surfs[vis].y          = s->bounds.y;
+            surfs[vis].w          = s->bounds.w;
+            surfs[vis].h          = s->bounds.h;
             vis++;
         }
     }
@@ -203,7 +188,7 @@ static gsp_err_t tx_end_frame(gsp_driver_t *drv, const gsp_scene_t *sc, uint32_t
     uint8_t flags = tx->keyframe_pending ? GSP_PKT_FLAG_KEYFRAME : 0u;
     tx->keyframe_pending = false;
     return send_pkt(tx, GSP_MSG_FRAME_SYNC, flags, frame_id,
-                    &sync, sizeof(sync), gens, (uint32_t)vis * sizeof(gsp_surf_gen_t));
+                    &sync, sizeof(sync), surfs, (uint32_t)vis * sizeof(gsp_sync_surf_t));
 }
 
 static void tx_on_resource(gsp_driver_t *drv, const gsp_scene_t *sc,
@@ -218,23 +203,19 @@ static void tx_on_resource(gsp_driver_t *drv, const gsp_scene_t *sc,
     } else if (kind == GSP_RES_TEX) {
         const gsp_tex_entry_t *t = gsp_tex_find(sc, id);
         if (t) send_texture(tx, t, sc->frame_id, 0u);
-    } else if (kind == GSP_RES_SURFACE_CFG) {
-        const gsp_surface_t *s = gsp_surface_find(sc, id);
-        if (s) send_surface_cfg(tx, sc, s, sc->frame_id, 0u);
     }
 }
 
-void gsp_wire_tx_init(gsp_wire_tx_t *tx, gsp_wire_write_fn write_fn, void *write_user,
-                      uint16_t mtu)
+gsp_err_t gsp_wire_tx_init(gsp_wire_tx_t *tx, gsp_wire_write_fn write_fn, void *write_user,
+                           uint8_t *pkt_buf, uint16_t pkt_cap)
 {
-    if (!tx) return;
-    if (mtu == 0u || mtu > GSP_TX_MAX_PKT) mtu = 1400u;
-    if (mtu < 64u) mtu = 64u;
+    if (!tx || !write_fn || !pkt_buf || pkt_cap < 64u) return GSP_ERR_INVAL;
 
     memset(tx, 0, sizeof(*tx));
     tx->write_fn            = write_fn;
     tx->write_user          = write_user;
-    tx->mtu                 = mtu;
+    tx->pkt_buf             = pkt_buf;
+    tx->mtu                 = pkt_cap;
     tx->carousel_period     = 25u;
     tx->keyframe_pending    = true;
     tx->only_dirty_surfaces = true;
@@ -244,6 +225,7 @@ void gsp_wire_tx_init(gsp_wire_tx_t *tx, gsp_wire_write_fn write_fn, void *write
     tx->base.render_surface = tx_render_surface;
     tx->base.end_frame      = tx_end_frame;
     tx->base.on_resource    = tx_on_resource;
+    return GSP_OK;
 }
 
 void gsp_wire_tx_request_keyframe(gsp_wire_tx_t *tx)
@@ -284,13 +266,9 @@ gsp_err_t gsp_wire_tx_handle_nack(gsp_wire_tx_t *tx, const gsp_scene_t *sc,
         const gsp_tex_entry_t *t = gsp_tex_find(sc, nack.res_id);
         return t ? send_texture(tx, t, sc->frame_id, 0u) : GSP_ERR_NOTFOUND;
     }
-    case GSP_RES_SURFACE_CFG: {
-        const gsp_surface_t *s = gsp_surface_find(sc, nack.res_id);
-        return s ? send_surface_cfg(tx, sc, s, sc->frame_id, 0u) : GSP_ERR_NOTFOUND;
-    }
     case GSP_RES_SURFACE_DL: {
         const gsp_surface_t *s = gsp_surface_find(sc, nack.res_id);
-        return s ? send_surface_dl(tx, s, sc->frame_id, 0u) : GSP_ERR_NOTFOUND;
+        return (s && s->gen > 0u) ? send_surface_dl(tx, s, sc->frame_id, 0u) : GSP_ERR_NOTFOUND;
     }
     default:
         return GSP_ERR_INVAL;

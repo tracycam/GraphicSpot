@@ -41,11 +41,11 @@ Zero `malloc`, zero `libm`, zero soft-float, zero `__divdi3`/`__udivdi3`, zero s
 
 | Module | Files | RV32IMFC (`riscv-wch-elf-gcc`) | ARM Cortex-M4 (`arm-none-eabi-gcc`) |
 |---|---|---:|---:|
-| **Core ABI** (`libgsp_core`) | `gsp_ir` + `gsp_enc` + `gsp_scene` | **5,668 B** (`gsp_enc` alone: `2,396 B`) | **4,856 B** |
-| **Wire TX** (`libgsp_wire_tx`) | `gsp_crc16` + `gsp_wire_tx` | **2,194 B** | **1,762 B** |
-| **Wire RX** (`libgsp_wire_rx`) | `gsp_crc16` + `gsp_wire_rx` (`sizeof = 2,576 B`) | **1,988 B** | **1,748 B** |
-| **Reference CPU** (`libgsp_sw`) | `gsp_sw_rast` (MONO1/A4/SDF8 + ARGB8888) + `gsp_font_ref` | **11,519 B** | **10,193 B** |
-| **Total (entire library)** | **8 `.c` files** | **21,239 B** | **18,459 B** |
+| **Core ABI** (`libgsp_core`) | `gsp_ir` + `gsp_enc` + `gsp_scene` | **5,576 B** (`gsp_enc` alone: `2,396 B`) | **4,760 B** |
+| **Wire TX** (`libgsp_wire_tx`) | `gsp_crc16` + `gsp_wire_tx` (max stack `160 B`) | **2,018 B** | **1,654 B** |
+| **Wire RX** (`libgsp_wire_rx`) | `gsp_crc16` + `gsp_wire_rx` (`sizeof = 2,816 B`) | **2,684 B** | **2,308 B** |
+| **Reference CPU** (`libgsp_sw`) | `gsp_sw_rast` (MONO1/A4/SDF8 + FIT viewport) + `gsp_font_ref` | **11,869 B** | **10,493 B** |
+| **Total (entire library)** | **8 `.c` files** | **22,017 B** | **19,115 B** |
 
 ## Quickstart
 

@@ -30,7 +30,6 @@ void gsp_scene_set_driver(gsp_scene_t *sc, gsp_driver_t *driver)
     for (uint32_t i = 0; i < GSP_MAX_SURFACES; i++) {
         if (sc->surfaces[i].used) {
             sc->surfaces[i].dirty = true;
-            driver->on_resource(driver, sc, GSP_RES_SURFACE_CFG, sc->surfaces[i].surface_id);
         }
     }
 }
@@ -95,9 +94,6 @@ gsp_err_t gsp_surface_create(gsp_scene_t *sc, uint16_t surface_id, int16_t z_ord
     s->surface_id = surface_id;
     s->z_order    = z_order;
     s->bounds     = bounds;
-    if (sc->driver && sc->driver->on_resource) {
-        sc->driver->on_resource(sc->driver, sc, GSP_RES_SURFACE_CFG, surface_id);
-    }
     return GSP_OK;
 }
 
@@ -106,10 +102,6 @@ gsp_err_t gsp_surface_destroy(gsp_scene_t *sc, uint16_t surface_id)
     if (!sc) return GSP_ERR_INVAL;
     gsp_surface_t *s = find_surf_mut(sc, surface_id);
     if (!s) return GSP_ERR_NOTFOUND;
-    s->visible = false;
-    if (sc->driver && sc->driver->on_resource) {
-        sc->driver->on_resource(sc->driver, sc, GSP_RES_SURFACE_CFG, surface_id);
-    }
     memset(s, 0, sizeof(*s));
     return GSP_OK;
 }
@@ -122,9 +114,6 @@ gsp_err_t gsp_surface_set_visible(gsp_scene_t *sc, uint16_t surface_id, bool vis
     if (s->visible != visible) {
         s->visible = visible;
         s->dirty   = true;
-        if (sc->driver && sc->driver->on_resource) {
-            sc->driver->on_resource(sc->driver, sc, GSP_RES_SURFACE_CFG, surface_id);
-        }
     }
     return GSP_OK;
 }
@@ -137,9 +126,6 @@ gsp_err_t gsp_surface_set_z(gsp_scene_t *sc, uint16_t surface_id, int16_t z_orde
     if (s->z_order != z_order) {
         s->z_order = z_order;
         s->dirty   = true;
-        if (sc->driver && sc->driver->on_resource) {
-            sc->driver->on_resource(sc->driver, sc, GSP_RES_SURFACE_CFG, surface_id);
-        }
     }
     return GSP_OK;
 }
@@ -156,7 +142,9 @@ gsp_err_t gsp_surface_submit(gsp_scene_t *sc, uint16_t surface_id,
 
     s->dl_data = (const uint8_t *)dl_buf;
     s->dl_len  = dl_len;
-    s->gen++;
+    sc->next_gen++;
+    if (sc->next_gen == 0u) sc->next_gen = 1u;
+    s->gen     = sc->next_gen;
     s->dirty   = true;
     return GSP_OK;
 }

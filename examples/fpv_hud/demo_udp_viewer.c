@@ -94,7 +94,7 @@ int main(int argc, char **argv)
     example_cairo_drv_init(&cb, csurf, w, h);
     cb.draw_backdrop = viewer_backdrop;
 
-    static uint8_t arena[131072];
+    static uint8_t arena[196608];
     gsp_rx_cfg_t rcfg = { arena, sizeof(arena), 8192u, 16384u, 4u, 4u, 4u };
     gsp_wire_rx_t rx;
     gsp_wire_rx_init(&rx, &cb.base, &rcfg, rx_nack_send, &u);

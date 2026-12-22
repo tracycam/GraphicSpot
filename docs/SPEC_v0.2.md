@@ -52,11 +52,14 @@ Every backend MUST implement the identical scope rule:
 
 ---
 
-## 4. Standardized Wire Protocol (`GSP\x01`, `0x01505347`)
+## 4. Standardized Wire Protocol (`GSP\x01`, `0x01505347`, 5 Message Types)
 
 16-byte header (`gsp_pkt_hdr_t`):
 `magic(4) | msg_type(1) | flags(1) | seq(2) | payload_len(2) | crc16(2) | frame_id(4)`.
 
-- `SURFACE_CFG (1)`, `SURFACE_DL (2)`, `CACHE_DL (3)`, `TEX_DEF (4)`: chunked via `(total_len, offset)` for any MTU (`>= 64 B`). Contiguous reassembly rejects partial gaps cleanly.
-- `FRAME_SYNC (5)`: carries `(canvas_w, canvas_h, clear_col, surface_count)` followed by `surface_count × { uint16_t surface_id; uint16_t gen; }`. RX compares every visible surface's `gen` against its local slot and emits `RES_NACK(GSP_RES_SURFACE_DL, surface_id)` on any drop—guaranteeing 100% eventual consistency even when TX sends only dirty surfaces.
-- `RES_NACK (6)`: `{ uint8_t res_kind; uint8_t rsv; uint16_t res_id; }` for `CACHE_DL`, `TEX`, `SURFACE_CFG`, or `SURFACE_DL`.
+- `SURFACE_DL (1)`, `CACHE_DL (2)`, `TEX_DEF (3)`: chunked via `(total_len, offset)` for any MTU (`>= 64 B`). RX writes strictly into dedicated staging buffers and pointer-swaps O(1) only upon contiguous completion and validation—live committed scene buffers are never mutated in-place.
+- `FRAME_SYNC (4)`: **authoritative declarative scene manifest**. Carries `(canvas_w, canvas_h, clear_col, surface_count)` followed by `surface_count × { surface_id, gen, z_order, rsv, x, y, w, h }` (16 B/surface). There is no separate `SURFACE_CFG` packet to lose or race:
+  - Destroyed/hidden surfaces are absent from `FRAME_SYNC` and immediately pruned on the next commit (zero ghosts, zero slot leaks).
+  - Scene-wide monotonic `gen` eliminates destroy/recreate ABA version aliasing.
+  - RX presents (`out_frame_ready = true`) **strictly atomically** only when every visible surface matches `gen` and all referenced `OP_CALL` caches and `OP_BLIT` textures exist; otherwise RX emits `RES_NACK`, retains the previous complete frame untouched, and auto-commits as soon as delayed retransmissions complete.
+- `RES_NACK (5)`: `{ uint8_t res_kind; uint8_t rsv; uint16_t res_id; }` for `CACHE_DL`, `TEX`, or `SURFACE_DL`.

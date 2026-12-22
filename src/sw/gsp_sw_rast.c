@@ -220,6 +220,8 @@ void gsp_sink_argb8888_init(gsp_sink_t *s, uint32_t *fb, uint16_t w, uint16_t h,
 typedef struct {
     gsp_sink_t           *s;
     const gsp_font_prov_t *fp;
+    int32_t               vp_x_q4;
+    int32_t               vp_y_q4;
     int32_t               sx_q12;
     int32_t               sy_q12;
     int32_t               su_q12;
@@ -238,12 +240,12 @@ typedef struct {
 
 static inline int32_t map_x_q4(const rast_state_t *st, int32_t log_x_q4)
 {
-    return (int32_t)((((int64_t)(log_x_q4 + st->tx_q4) * st->sx_q12) + 2048) >> 12);
+    return st->vp_x_q4 + (int32_t)((((int64_t)(log_x_q4 + st->tx_q4) * st->sx_q12) + 2048) >> 12);
 }
 
 static inline int32_t map_y_q4(const rast_state_t *st, int32_t log_y_q4)
 {
-    return (int32_t)((((int64_t)(log_y_q4 + st->ty_q4) * st->sy_q12) + 2048) >> 12);
+    return st->vp_y_q4 + (int32_t)((((int64_t)(log_y_q4 + st->ty_q4) * st->sy_q12) + 2048) >> 12);
 }
 
 static inline int32_t map_dx_q4(const rast_state_t *st, int32_t log_dx_q4)
@@ -275,10 +277,10 @@ static void state_apply_clip(rast_state_t *st, const gsp_rect_t *r)
     int32_t bx1_q4 = ((int32_t)(r->x + r->w) << 4) + st->base_tx_q4;
     int32_t by1_q4 = ((int32_t)(r->y + r->h) << 4) + st->base_ty_q4;
 
-    int32_t px0 = (int32_t)((((int64_t)bx0_q4 * st->sx_q12) + 32768) >> 16);
-    int32_t py0 = (int32_t)((((int64_t)by0_q4 * st->sy_q12) + 32768) >> 16);
-    int32_t px1 = (int32_t)((((int64_t)bx1_q4 * st->sx_q12) + 32768) >> 16);
-    int32_t py1 = (int32_t)((((int64_t)by1_q4 * st->sy_q12) + 32768) >> 16);
+    int32_t px0 = (st->vp_x_q4 >> 4) + (int32_t)((((int64_t)bx0_q4 * st->sx_q12) + 32768) >> 16);
+    int32_t py0 = (st->vp_y_q4 >> 4) + (int32_t)((((int64_t)by0_q4 * st->sy_q12) + 32768) >> 16);
+    int32_t px1 = (st->vp_x_q4 >> 4) + (int32_t)((((int64_t)bx1_q4 * st->sx_q12) + 32768) >> 16);
+    int32_t py1 = (st->vp_y_q4 >> 4) + (int32_t)((((int64_t)by1_q4 * st->sy_q12) + 32768) >> 16);
 
     st->clip_x0 = imax32(st->base_clip_x0, px0);
     st->clip_y0 = imax32(st->base_clip_y0, py0);
@@ -1143,18 +1145,18 @@ static gsp_err_t exec_dl_depth(rast_state_t *st, const gsp_scene_t *sc,
  * gsp_driver_t Glue (Supports Partial dirty_rect Clear & Clip)
  * ============================================================================ */
 
-static void compute_phys_rect(int32_t sx_q12, int32_t sy_q12, uint16_t max_w, uint16_t max_h,
-                              const gsp_rect_t *r,
+static void compute_phys_rect(int32_t vp_x, int32_t vp_y, int32_t sx_q12, int32_t sy_q12,
+                              uint16_t max_w, uint16_t max_h, const gsp_rect_t *r,
                               int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1)
 {
     if (!r) {
         *x0 = 0; *y0 = 0; *x1 = max_w; *y1 = max_h;
         return;
     }
-    *x0 = imax32(0,     (int32_t)((((int64_t)r->x * sx_q12) + 2048) >> 12));
-    *y0 = imax32(0,     (int32_t)((((int64_t)r->y * sy_q12) + 2048) >> 12));
-    *x1 = imin32(max_w, (int32_t)((((int64_t)(r->x + r->w) * sx_q12) + 2048) >> 12));
-    *y1 = imin32(max_h, (int32_t)((((int64_t)(r->y + r->h) * sy_q12) + 2048) >> 12));
+    *x0 = imax32(0,     vp_x + (int32_t)((((int64_t)r->x * sx_q12) + 2048) >> 12));
+    *y0 = imax32(0,     vp_y + (int32_t)((((int64_t)r->y * sy_q12) + 2048) >> 12));
+    *x1 = imin32(max_w, vp_x + (int32_t)((((int64_t)(r->x + r->w) * sx_q12) + 2048) >> 12));
+    *y1 = imin32(max_h, vp_y + (int32_t)((((int64_t)(r->y + r->h) * sy_q12) + 2048) >> 12));
 }
 
 static gsp_err_t sw_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
@@ -1165,16 +1167,35 @@ static gsp_err_t sw_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
     if (!sw || !sw->sink || !sw->sink->ops) return GSP_ERR_INVAL;
 
     if (sc && sc->canvas_w > 0u && sc->canvas_h > 0u) {
-        sw->scale_x_q12 = (int32_t)(((uint32_t)sw->sink->width  << 12) / sc->canvas_w);
-        sw->scale_y_q12 = (int32_t)(((uint32_t)sw->sink->height << 12) / sc->canvas_h);
+        if (sw->viewport.w > 0 && sw->viewport.h > 0) {
+            /* Caller-specified physical viewport (stretch / safe margin / PiP) */
+            sw->vp_x_px     = sw->viewport.x;
+            sw->vp_y_px     = sw->viewport.y;
+            sw->vp_w_px     = sw->viewport.w;
+            sw->vp_h_px     = sw->viewport.h;
+            sw->scale_x_q12 = (int32_t)(((uint32_t)sw->vp_w_px << 12) / sc->canvas_w);
+            sw->scale_y_q12 = (int32_t)(((uint32_t)sw->vp_h_px << 12) / sc->canvas_h);
+        } else {
+            /* Default: isotropic centered FIT (circles remain circles on ANY aspect ratio!) */
+            uint32_t sx = ((uint32_t)sw->sink->width  << 12) / sc->canvas_w;
+            uint32_t sy = ((uint32_t)sw->sink->height << 12) / sc->canvas_h;
+            uint32_t su = (sx < sy) ? sx : sy;
+            sw->scale_x_q12 = (int32_t)su;
+            sw->scale_y_q12 = (int32_t)su;
+            sw->vp_w_px     = (int32_t)(((int64_t)sc->canvas_w * (int64_t)su + 2048) >> 12);
+            sw->vp_h_px     = (int32_t)(((int64_t)sc->canvas_h * (int64_t)su + 2048) >> 12);
+            sw->vp_x_px     = ((int32_t)sw->sink->width  - sw->vp_w_px) >> 1;
+            sw->vp_y_px     = ((int32_t)sw->sink->height - sw->vp_h_px) >> 1;
+        }
     } else {
-        sw->scale_x_q12 = 4096;
-        sw->scale_y_q12 = 4096;
+        sw->vp_x_px = 0; sw->vp_y_px = 0;
+        sw->vp_w_px = sw->sink->width; sw->vp_h_px = sw->sink->height;
+        sw->scale_x_q12 = 4096; sw->scale_y_q12 = 4096;
     }
 
     int32_t x0, y0, x1, y1;
-    compute_phys_rect(sw->scale_x_q12, sw->scale_y_q12, sw->sink->width, sw->sink->height,
-                      dirty_rect, &x0, &y0, &x1, &y1);
+    compute_phys_rect(sw->vp_x_px, sw->vp_y_px, sw->scale_x_q12, sw->scale_y_q12,
+                      sw->sink->width, sw->sink->height, dirty_rect, &x0, &y0, &x1, &y1);
     if (x0 < x1 && y0 < y1) {
         sw->sink->ops->clear_rect(sw->sink, x0, y0, x1, y1, sc ? sc->clear_col : 0u);
     }
@@ -1188,19 +1209,21 @@ gsp_err_t gsp_sw_exec_dl(gsp_sw_drv_t *sw, const gsp_scene_t *sc,
     if (!sw || !sw->sink || !sw->sink->ops) return GSP_ERR_INVAL;
 
     rast_state_t st;
-    st.s      = sw->sink;
-    st.fp     = sw->font_prov;
-    st.sx_q12 = sw->scale_x_q12 ? sw->scale_x_q12 : 4096;
-    st.sy_q12 = sw->scale_y_q12 ? sw->scale_y_q12 : 4096;
-    st.su_q12 = (st.sx_q12 + st.sy_q12) >> 1;
+    st.s       = sw->sink;
+    st.fp      = sw->font_prov;
+    st.vp_x_q4 = sw->vp_x_px << 4;
+    st.vp_y_q4 = sw->vp_y_px << 4;
+    st.sx_q12  = sw->scale_x_q12 ? sw->scale_x_q12 : 4096;
+    st.sy_q12  = sw->scale_y_q12 ? sw->scale_y_q12 : 4096;
+    st.su_q12  = (st.sx_q12 + st.sy_q12) >> 1;
 
     int32_t sx0, sy0, sx1, sy1;
-    compute_phys_rect(st.sx_q12, st.sy_q12, sw->sink->width, sw->sink->height,
-                      &surf_bounds, &sx0, &sy0, &sx1, &sy1);
+    compute_phys_rect(sw->vp_x_px, sw->vp_y_px, st.sx_q12, st.sy_q12,
+                      sw->sink->width, sw->sink->height, &surf_bounds, &sx0, &sy0, &sx1, &sy1);
     if (dirty_rect) {
         int32_t dx0, dy0, dx1, dy1;
-        compute_phys_rect(st.sx_q12, st.sy_q12, sw->sink->width, sw->sink->height,
-                          dirty_rect, &dx0, &dy0, &dx1, &dy1);
+        compute_phys_rect(sw->vp_x_px, sw->vp_y_px, st.sx_q12, st.sy_q12,
+                          sw->sink->width, sw->sink->height, dirty_rect, &dx0, &dy0, &dx1, &dy1);
         sx0 = imax32(sx0, dx0); sy0 = imax32(sy0, dy0);
         sx1 = imin32(sx1, dx1); sy1 = imin32(sy1, dy1);
     }
@@ -1230,18 +1253,21 @@ static gsp_err_t sw_render_surface(gsp_driver_t *drv, const gsp_scene_t *sc,
 void gsp_sw_drv_init(gsp_sw_drv_t *sw, gsp_sink_t *sink)
 {
     if (!sw) return;
+    memset(sw, 0, sizeof(*sw));
     sw->sink                = sink;
-    sw->font_prov           = NULL;
     sw->scale_x_q12         = 4096;
     sw->scale_y_q12         = 4096;
     sw->base.user           = sw;
     sw->base.begin_frame    = sw_begin_frame;
     sw->base.render_surface = sw_render_surface;
-    sw->base.end_frame      = NULL;
-    sw->base.on_resource    = NULL;
 }
 
 void gsp_sw_drv_set_font_prov(gsp_sw_drv_t *sw, const gsp_font_prov_t *prov)
 {
     if (sw) sw->font_prov = prov;
+}
+
+void gsp_sw_drv_set_viewport(gsp_sw_drv_t *sw, gsp_rect_t vp)
+{
+    if (sw) sw->viewport = vp;
 }

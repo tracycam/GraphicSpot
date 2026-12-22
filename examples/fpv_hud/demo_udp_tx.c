@@ -49,8 +49,9 @@ int main(int argc, char **argv)
     u.dst.sin_port   = htons((uint16_t)port);
     inet_pton(AF_INET, host, &u.dst.sin_addr);
 
+    static uint8_t tx_pkt_buf[1400];
     gsp_wire_tx_t tx;
-    gsp_wire_tx_init(&tx, udp_write, &u, 1400u);
+    gsp_wire_tx_init(&tx, udp_write, &u, tx_pkt_buf, sizeof(tx_pkt_buf));
 
     gsp_scene_t sc;
     fpv_hud_app_t app;

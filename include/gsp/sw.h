@@ -82,12 +82,20 @@ typedef struct {
     gsp_driver_t          base;
     gsp_sink_t           *sink;
     const gsp_font_prov_t *font_prov; /* NULL -> built-in reference pixel font */
+    gsp_rect_t            viewport;   /* physical dest rect; w<=0|h<=0 -> auto isotropic FIT */
+    int32_t               vp_x_px;
+    int32_t               vp_y_px;
+    int32_t               vp_w_px;
+    int32_t               vp_h_px;
     int32_t               scale_x_q12;
     int32_t               scale_y_q12;
 } gsp_sw_drv_t;
 
 void gsp_sw_drv_init(gsp_sw_drv_t *sw, gsp_sink_t *sink);
 void gsp_sw_drv_set_font_prov(gsp_sw_drv_t *sw, const gsp_font_prov_t *prov);
+/* Override physical destination viewport rect (e.g., stretch, safe margin, PiP).
+ * Pass {0,0,0,0} to restore default isotropic centered FIT. */
+void gsp_sw_drv_set_viewport(gsp_sw_drv_t *sw, gsp_rect_t vp);
 
 /* Standalone single Display-List execution (optional dirty_rect in logical space). */
 gsp_err_t gsp_sw_exec_dl(gsp_sw_drv_t *sw, const gsp_scene_t *sc,

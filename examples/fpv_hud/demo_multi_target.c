@@ -224,15 +224,16 @@ int main(int argc, char **argv)
     example_cairo_drv_init(&cb, csurf, hd_w, hd_h);
     cb.draw_backdrop = cairo_sky_backdrop;
 
-    /* Caller-supplied 64 KB RX Arena (no 448 KB static bloat!) */
-    static uint8_t rx_arena[65536];
+    /* Caller-supplied 96 KB RX Arena (slots + 3 staging buffers for O(1) pointer swap!) */
+    static uint8_t rx_arena[98304];
     gsp_rx_cfg_t rcfg = { rx_arena, sizeof(rx_arena), 4096u, 4096u, 4u, 4u, 4u };
     gsp_wire_rx_t rx;
     gsp_wire_rx_init(&rx, &cb.base, &rcfg, NULL, NULL);
 
+    static uint8_t tx_pkt_buf[256];
     loopback_t lb = { &rx };
     gsp_wire_tx_t tx;
-    gsp_wire_tx_init(&tx, loopback_write, &lb, 256u);
+    gsp_wire_tx_init(&tx, loopback_write, &lb, tx_pkt_buf, sizeof(tx_pkt_buf));
 
     gsp_drv_tee_t tee;
     gsp_drv_tee_init(&tee, &sw_h415.base, &tx.base);
@@ -262,7 +263,7 @@ int main(int argc, char **argv)
     cairo_surface_write_to_png(csurf, path);
     example_cairo_drv_fini(&cb);
     cairo_surface_destroy(csurf);
-    printf("[5] gsp_drv_tee Remote 1080p Cairo (MTU=256B, Arena=64KB)  -> %s\n\n", path);
+    printf("[5] gsp_drv_tee Remote 1080p Cairo (MTU=256B, Arena=96KB)  -> %s\n\n", path);
 
     double avg_b = (double)sum5 / 5.0;
     printf("Remote Wire Bandwidth (MTU=256B, CRC16 + FRAME_SYNC surface gen list):\n");

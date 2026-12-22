@@ -20,10 +20,9 @@ extern "C" {
 #endif
 
 typedef enum {
-    GSP_RES_CACHE_DL    = 1,
-    GSP_RES_TEX         = 2,
-    GSP_RES_SURFACE_CFG = 3,
-    GSP_RES_SURFACE_DL  = 4
+    GSP_RES_CACHE_DL   = 1,
+    GSP_RES_TEX        = 2,
+    GSP_RES_SURFACE_DL = 3
 } gsp_res_kind_t;
 
 typedef struct {
@@ -78,6 +77,7 @@ struct gsp_scene {
     uint16_t          canvas_h;
     gsp_color_t       clear_col;
     uint32_t          frame_id;
+    uint16_t          next_gen;       /* scene-wide monotonic gen (prevents destroy/recreate ABA) */
     bool              has_dirty_rect;
     gsp_rect_t        dirty_rect;
     gsp_driver_t     *driver;
