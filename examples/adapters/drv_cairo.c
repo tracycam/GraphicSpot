@@ -268,7 +268,7 @@ static gsp_err_t cairo_exec_dl(ex_cairo_drv_t *cb, const gsp_scene_t *sc,
 
         case GSP_OP_BLIT: {
             const gsp_cmd_blit_t *c = &cmd.u.blit.base;
-            const gsp_tex_entry_t *tex = gsp_tex_find(sc, c->tex_id);
+            const gsp_tex_obj_t *tex = gsp_tex_find(sc, c->tex_id);
             if (!tex || !tex->pixels || c->dst_w <= 0 || c->dst_h <= 0) break;
 
             int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, tex->w);
@@ -313,7 +313,7 @@ static gsp_err_t cairo_exec_dl(ex_cairo_drv_t *cb, const gsp_scene_t *sc,
         }
 
         case GSP_OP_CALL: {
-            const gsp_cache_entry_t *ent = gsp_cache_find(sc, cmd.u.call.dl_id);
+            const gsp_dl_obj_t *ent = gsp_dl_find(sc, cmd.u.call.dl_id);
             if (ent && ent->data && ent->len > 0u) {
                 cairo_save(cr);
                 cairo_translate(cr, tx + fx_d(cmd.u.call.dx), ty + fx_d(cmd.u.call.dy));
@@ -333,46 +333,48 @@ static gsp_err_t cairo_exec_dl(ex_cairo_drv_t *cb, const gsp_scene_t *sc,
     return (rc == 0) ? GSP_OK : (gsp_err_t)rc;
 }
 
-static gsp_err_t cb_begin(gsp_driver_t *d, const gsp_scene_t *sc, uint32_t fid, const gsp_rect_t *dirty)
+static gsp_err_t cb_begin(gsp_driver_t *d, const gsp_scene_t *sc, const gsp_snapshot_t *snap)
 {
-    (void)fid; (void)dirty;
+    (void)sc;
     ex_cairo_drv_t *cb = (ex_cairo_drv_t *)d->user;
     cairo_t *cr = cb->cr;
     cairo_save(cr);
     cairo_identity_matrix(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    set_col(cr, sc->clear_col);
+    set_col(cr, snap->clear_col);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     if (cb->draw_backdrop) cb->draw_backdrop(cr, cb->phys_w, cb->phys_h, cb->backdrop_user);
     cairo_restore(cr);
 
     cairo_identity_matrix(cr);
-    if (sc->canvas_w > 0u && sc->canvas_h > 0u) {
-        cairo_scale(cr, (double)cb->phys_w / (double)sc->canvas_w,
-                        (double)cb->phys_h / (double)sc->canvas_h);
+    if (snap->canvas_w > 0u && snap->canvas_h > 0u) {
+        cairo_scale(cr, (double)cb->phys_w / (double)snap->canvas_w,
+                        (double)cb->phys_h / (double)snap->canvas_h);
     }
     return GSP_OK;
 }
 
 static gsp_err_t cb_render(gsp_driver_t *d, const gsp_scene_t *sc,
-                           const gsp_surface_t *surf, const gsp_rect_t *dirty)
+                           const gsp_snapshot_t *snap, const gsp_layer_t *layer)
 {
-    (void)dirty;
+    (void)snap;
     ex_cairo_drv_t *cb = (ex_cairo_drv_t *)d->user;
-    if (!surf->dl_data || surf->dl_len == 0u) return GSP_OK;
+    if (!layer || layer->dl_id == 0u) return GSP_OK;
+    const gsp_dl_obj_t *dl = gsp_dl_find(sc, layer->dl_id);
+    if (!dl || !dl->data || dl->len == 0u) return GSP_OK;
     cairo_save(cb->cr);
-    cairo_rectangle(cb->cr, surf->bounds.x, surf->bounds.y, surf->bounds.w, surf->bounds.h);
+    cairo_rectangle(cb->cr, layer->bounds.x, layer->bounds.y, layer->bounds.w, layer->bounds.h);
     cairo_clip(cb->cr);
     cairo_set_operator(cb->cr, CAIRO_OPERATOR_OVER);
-    gsp_err_t err = cairo_exec_dl(cb, sc, surf->dl_data, surf->dl_len, 0u);
+    gsp_err_t err = cairo_exec_dl(cb, sc, dl->data, dl->len, 0u);
     cairo_restore(cb->cr);
     return err;
 }
 
-static gsp_err_t cb_end(gsp_driver_t *d, const gsp_scene_t *sc, uint32_t fid)
+static gsp_err_t cb_end(gsp_driver_t *d, const gsp_scene_t *sc, const gsp_snapshot_t *snap)
 {
-    (void)sc; (void)fid;
+    (void)sc; (void)snap;
     ex_cairo_drv_t *cb = (ex_cairo_drv_t *)d->user;
     cairo_surface_flush(cb->surface);
     return GSP_OK;
@@ -382,15 +384,15 @@ gsp_err_t example_cairo_drv_init(ex_cairo_drv_t *cb, cairo_surface_t *surface, i
 {
     if (!cb || !surface) return GSP_ERR_INVAL;
     memset(cb, 0, sizeof(*cb));
-    cb->surface             = surface;
-    cb->cr                  = cairo_create(surface);
-    cb->phys_w              = phys_w;
-    cb->phys_h              = phys_h;
-    cb->font_family         = "DejaVu Sans Mono";
-    cb->base.user           = cb;
-    cb->base.begin_frame    = cb_begin;
-    cb->base.render_surface = cb_render;
-    cb->base.end_frame      = cb_end;
+    cb->surface           = surface;
+    cb->cr                = cairo_create(surface);
+    cb->phys_w            = phys_w;
+    cb->phys_h            = phys_h;
+    cb->font_family       = "DejaVu Sans Mono";
+    cb->base.user         = cb;
+    cb->base.begin_frame  = cb_begin;
+    cb->base.render_layer = cb_render;
+    cb->base.end_frame    = cb_end;
     return GSP_OK;
 }
 

@@ -126,7 +126,7 @@ static void build_static_chrome(fpv_hud_app_t *app)
                       COL_CYAN, GSP_ALIGN_LEFT, GSP_VALIGN_MIDDLE);
 
     app->chrome_len = gsp_enc_len(&e);
-    gsp_cache_set(app->sc, FPV_CACHE_CHROME, app->dl_chrome, app->chrome_len);
+    gsp_dl_set(app->sc, FPV_DL_CHROME, app->dl_chrome, app->chrome_len);
 }
 
 static void build_vector_surface(fpv_hud_app_t *app)
@@ -291,14 +291,14 @@ static void build_vector_surface(fpv_hud_app_t *app)
 
     gsp_enc_reset_state(&e);
     app->vec_len = gsp_enc_len(&e);
-    gsp_surface_submit(app->sc, FPV_SURF_VEC, app->dl_vec, app->vec_len);
+    gsp_layer_submit(app->sc, FPV_LAYER_VEC, FPV_DL_VEC, app->dl_vec, app->vec_len);
 }
 
 static void build_cards_surface(fpv_hud_app_t *app)
 {
     gsp_enc_t e;
     gsp_enc_init(&e, app->dl_cards, sizeof(app->dl_cards));
-    gsp_enc_call(&e, FPV_CACHE_CHROME, 0, 0);
+    gsp_enc_call(&e, FPV_DL_CHROME, 0, 0);
 
     char buf[32], *p;
 
@@ -362,7 +362,7 @@ static void build_cards_surface(fpv_hud_app_t *app)
                      gsp_fx_from_float(2.0f), COL_CYAN);
 
     app->cards_len = gsp_enc_len(&e);
-    gsp_surface_submit(app->sc, FPV_SURF_CARDS, app->dl_cards, app->cards_len);
+    gsp_layer_submit(app->sc, FPV_LAYER_CARDS, FPV_DL_CARDS, app->dl_cards, app->cards_len);
 }
 
 void fpv_hud_init(fpv_hud_app_t *app, gsp_scene_t *sc)
@@ -390,8 +390,8 @@ void fpv_hud_init(fpv_hud_app_t *app, gsp_scene_t *sc)
     }
 
     gsp_rect_t full = { 0, 0, (int16_t)FPV_HUD_W, (int16_t)FPV_HUD_H };
-    gsp_surface_create(sc, FPV_SURF_VEC,   0, full);
-    gsp_surface_create(sc, FPV_SURF_CARDS, 1, full);
+    gsp_layer_create(sc, FPV_LAYER_VEC,   0, full);
+    gsp_layer_create(sc, FPV_LAYER_CARDS, 1, full);
 
     gsp_tex_set(sc, FPV_TEX_QUAD, GSP_TEX_ARGB8888, 16u, 16u, k_quad_icon_16x16);
     build_static_chrome(app);

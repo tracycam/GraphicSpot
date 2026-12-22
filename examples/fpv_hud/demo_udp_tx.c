@@ -56,10 +56,11 @@ int main(int argc, char **argv)
     gsp_scene_t sc;
     fpv_hud_app_t app;
     gsp_scene_init(&sc, FPV_HUD_W, FPV_HUD_H, &tx.base);
+    gsp_scene_set_epoch(&sc, ((uint32_t)getpid() << 8) | 1u);
     fpv_hud_init(&app, &sc);
 
-    printf("[gsp_udp_tx] Streaming unmodified fpv_hud_app -> %s:%d @ 50 Hz (frames=%d)...\n",
-           host, port, frames);
+    printf("[gsp_udp_tx] Streaming unmodified fpv_hud_app -> %s:%d (epoch=0x%X @ 50 Hz, frames=%d)...\n",
+           host, port, sc.epoch, frames);
 
     uint64_t t0 = now_ms_mono();
     int sent = 0;

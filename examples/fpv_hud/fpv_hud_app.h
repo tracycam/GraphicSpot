@@ -14,9 +14,11 @@ extern "C" {
 
 #define FPV_HUD_W        512u
 #define FPV_HUD_H        288u
-#define FPV_SURF_VEC     0u  /* z=0: 50 Hz artificial horizon, compass & tapes */
-#define FPV_SURF_CARDS   1u  /* z=1: 10 Hz smoked-glass telemetry cards */
-#define FPV_CACHE_CHROME 1u  /* static card shells, icons & fixed tags */
+#define FPV_LAYER_VEC    0u  /* z=0: 50 Hz artificial horizon, compass & tapes */
+#define FPV_LAYER_CARDS  1u  /* z=1: 10 Hz smoked-glass telemetry cards */
+#define FPV_DL_CHROME    1u  /* static card shells, icons & fixed tags (OP_CALL) */
+#define FPV_DL_VEC       2u  /* dynamic 50 Hz vector Display-List */
+#define FPV_DL_CARDS     3u  /* dynamic 10 Hz cards Display-List */
 #define FPV_TEX_QUAD     1u  /* 16x16 quadcopter emblem */
 
 typedef struct {

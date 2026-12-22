@@ -1007,7 +1007,7 @@ static void draw_text(const rast_state_t *st, const gsp_cmd_text_t *c,
 static void draw_blit(const rast_state_t *st, const gsp_scene_t *sc,
                       const gsp_cmd_blit_t *c, bool has_src, const gsp_src_rect_t *srect)
 {
-    const gsp_tex_entry_t *tex = gsp_tex_find(sc, c->tex_id);
+    const gsp_tex_obj_t *tex = gsp_tex_find(sc, c->tex_id);
     if (!tex || !tex->pixels || c->dst_w <= 0 || c->dst_h <= 0) return;
 
     int32_t sx0 = has_src ? srect->sx : 0;
@@ -1116,7 +1116,7 @@ static gsp_err_t exec_dl_depth(rast_state_t *st, const gsp_scene_t *sc,
             draw_blit(st, sc, &cmd.u.blit.base, cmd.u.blit.has_src, &cmd.u.blit.src);
             break;
         case GSP_OP_CALL: {
-            const gsp_cache_entry_t *ent = gsp_cache_find(sc, cmd.u.call.dl_id);
+            const gsp_dl_obj_t *ent = gsp_dl_find(sc, cmd.u.call.dl_id);
             if (ent && ent->data && ent->len > 0u) {
                 rast_state_t saved = *st;
                 /* Push strict child scope anchored at current (tx, ty) and current clip */
@@ -1160,30 +1160,30 @@ static void compute_phys_rect(int32_t vp_x, int32_t vp_y, int32_t sx_q12, int32_
 }
 
 static gsp_err_t sw_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
-                                uint32_t frame_id, const gsp_rect_t *dirty_rect)
+                                const gsp_snapshot_t *snap)
 {
-    (void)frame_id;
+    (void)sc;
     gsp_sw_drv_t *sw = (gsp_sw_drv_t *)drv->user;
     if (!sw || !sw->sink || !sw->sink->ops) return GSP_ERR_INVAL;
 
-    if (sc && sc->canvas_w > 0u && sc->canvas_h > 0u) {
+    if (snap && snap->canvas_w > 0u && snap->canvas_h > 0u) {
         if (sw->viewport.w > 0 && sw->viewport.h > 0) {
             /* Caller-specified physical viewport (stretch / safe margin / PiP) */
             sw->vp_x_px     = sw->viewport.x;
             sw->vp_y_px     = sw->viewport.y;
             sw->vp_w_px     = sw->viewport.w;
             sw->vp_h_px     = sw->viewport.h;
-            sw->scale_x_q12 = (int32_t)(((uint32_t)sw->vp_w_px << 12) / sc->canvas_w);
-            sw->scale_y_q12 = (int32_t)(((uint32_t)sw->vp_h_px << 12) / sc->canvas_h);
+            sw->scale_x_q12 = (int32_t)(((uint32_t)sw->vp_w_px << 12) / snap->canvas_w);
+            sw->scale_y_q12 = (int32_t)(((uint32_t)sw->vp_h_px << 12) / snap->canvas_h);
         } else {
             /* Default: isotropic centered FIT (circles remain circles on ANY aspect ratio!) */
-            uint32_t sx = ((uint32_t)sw->sink->width  << 12) / sc->canvas_w;
-            uint32_t sy = ((uint32_t)sw->sink->height << 12) / sc->canvas_h;
+            uint32_t sx = ((uint32_t)sw->sink->width  << 12) / snap->canvas_w;
+            uint32_t sy = ((uint32_t)sw->sink->height << 12) / snap->canvas_h;
             uint32_t su = (sx < sy) ? sx : sy;
             sw->scale_x_q12 = (int32_t)su;
             sw->scale_y_q12 = (int32_t)su;
-            sw->vp_w_px     = (int32_t)(((int64_t)sc->canvas_w * (int64_t)su + 2048) >> 12);
-            sw->vp_h_px     = (int32_t)(((int64_t)sc->canvas_h * (int64_t)su + 2048) >> 12);
+            sw->vp_w_px     = (int32_t)(((int64_t)snap->canvas_w * (int64_t)su + 2048) >> 12);
+            sw->vp_h_px     = (int32_t)(((int64_t)snap->canvas_h * (int64_t)su + 2048) >> 12);
             sw->vp_x_px     = ((int32_t)sw->sink->width  - sw->vp_w_px) >> 1;
             sw->vp_y_px     = ((int32_t)sw->sink->height - sw->vp_h_px) >> 1;
         }
@@ -1195,9 +1195,10 @@ static gsp_err_t sw_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
 
     int32_t x0, y0, x1, y1;
     compute_phys_rect(sw->vp_x_px, sw->vp_y_px, sw->scale_x_q12, sw->scale_y_q12,
-                      sw->sink->width, sw->sink->height, dirty_rect, &x0, &y0, &x1, &y1);
+                      sw->sink->width, sw->sink->height,
+                      snap ? snap->dirty_rect : NULL, &x0, &y0, &x1, &y1);
     if (x0 < x1 && y0 < y1) {
-        sw->sink->ops->clear_rect(sw->sink, x0, y0, x1, y1, sc ? sc->clear_col : 0u);
+        sw->sink->ops->clear_rect(sw->sink, x0, y0, x1, y1, snap ? snap->clear_col : 0u);
     }
     return GSP_OK;
 }
@@ -1242,24 +1243,27 @@ gsp_err_t gsp_sw_exec_dl(gsp_sw_drv_t *sw, const gsp_scene_t *sc,
     return exec_dl_depth(&st, sc, dl, dl_len, 0u);
 }
 
-static gsp_err_t sw_render_surface(gsp_driver_t *drv, const gsp_scene_t *sc,
-                                   const gsp_surface_t *surf, const gsp_rect_t *dirty_rect)
+static gsp_err_t sw_render_layer(gsp_driver_t *drv, const gsp_scene_t *sc,
+                                 const gsp_snapshot_t *snap, const gsp_layer_t *layer)
 {
     gsp_sw_drv_t *sw = (gsp_sw_drv_t *)drv->user;
-    if (!surf->dl_data || surf->dl_len == 0u) return GSP_OK;
-    return gsp_sw_exec_dl(sw, sc, surf->dl_data, surf->dl_len, surf->bounds, dirty_rect);
+    if (!layer || layer->dl_id == 0u) return GSP_OK;
+    const gsp_dl_obj_t *dl = gsp_dl_find(sc, layer->dl_id);
+    if (!dl || !dl->data || dl->len == 0u) return GSP_OK;
+    return gsp_sw_exec_dl(sw, sc, dl->data, dl->len, layer->bounds,
+                          snap ? snap->dirty_rect : NULL);
 }
 
 void gsp_sw_drv_init(gsp_sw_drv_t *sw, gsp_sink_t *sink)
 {
     if (!sw) return;
     memset(sw, 0, sizeof(*sw));
-    sw->sink                = sink;
-    sw->scale_x_q12         = 4096;
-    sw->scale_y_q12         = 4096;
-    sw->base.user           = sw;
-    sw->base.begin_frame    = sw_begin_frame;
-    sw->base.render_surface = sw_render_surface;
+    sw->sink              = sink;
+    sw->scale_x_q12       = 4096;
+    sw->scale_y_q12       = 4096;
+    sw->base.user         = sw;
+    sw->base.begin_frame  = sw_begin_frame;
+    sw->base.render_layer = sw_render_layer;
 }
 
 void gsp_sw_drv_set_font_prov(gsp_sw_drv_t *sw, const gsp_font_prov_t *prov)

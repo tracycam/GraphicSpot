@@ -7,10 +7,12 @@
 #include "../adapters/drv_cairo.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #ifdef GSP_HAS_X11
@@ -63,6 +65,8 @@ int main(int argc, char **argv)
     if (u.fd < 0) { perror("socket"); return 1; }
     int one = 1;
     setsockopt(u.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct timeval tv = { 0, 25000 }; /* 25 ms idle tick for lost-COMMIT / lost-NACK recovery */
+    setsockopt(u.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_in baddr;
     memset(&baddr, 0, sizeof(baddr));
     baddr.sin_family      = AF_INET;
@@ -95,7 +99,7 @@ int main(int argc, char **argv)
     cb.draw_backdrop = viewer_backdrop;
 
     static uint8_t arena[196608];
-    gsp_rx_cfg_t rcfg = { arena, sizeof(arena), 8192u, 16384u, 4u, 4u, 4u };
+    gsp_rx_cfg_t rcfg = { arena, sizeof(arena), 8192u, 16384u, 8u, 4u };
     gsp_wire_rx_t rx;
     gsp_wire_rx_init(&rx, &cb.base, &rcfg, rx_nack_send, &u);
 
@@ -107,7 +111,10 @@ int main(int argc, char **argv)
     while (max_f <= 0 || (int)rx.frames_presented < max_f) {
         socklen_t plen = sizeof(u.peer);
         ssize_t n = recvfrom(u.fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&u.peer, &plen);
-        if (n <= 0) continue;
+        if (n <= 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) gsp_wire_rx_tick(&rx);
+            continue;
+        }
         u.has_peer = true;
         bool ready = false;
         gsp_wire_rx_feed_pkt(&rx, pkt, (uint32_t)n, &ready);
@@ -116,8 +123,9 @@ int main(int argc, char **argv)
             if (dpy) XFlush(dpy);
 #endif
             if ((rx.frames_presented % 25u) == 0u || (max_f > 0 && (int)rx.frames_presented == max_f)) {
-                printf("[gsp_udp_viewer] rendered frame=%u pkts_ok=%u bad_crc=%u nacks=%u\n",
-                       rx.frames_presented, rx.pkts_ok, rx.pkts_bad_crc, rx.nacks_sent);
+                printf("[gsp_udp_viewer] epoch=0x%X t=%u rendered=%u skipped=%u pkts_ok=%u stale=%u nacks=%u\n",
+                       rx.epoch, rx.committed_t, rx.frames_presented, rx.frames_skipped,
+                       rx.pkts_ok, rx.pkts_stale, rx.nacks_sent);
                 fflush(stdout);
             }
         }

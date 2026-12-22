@@ -125,11 +125,11 @@ int main(int argc, char **argv)
     fpv_hud_init(&app, &sc);
     for (uint32_t f = 1; f <= 35u; f++) fpv_hud_tick(&app, f * 20u);
 
-    printf("=== GraphicSpot v0.2 Pure-Core Multi-Target & Tee Demo ===\n");
+    printf("=== GraphicSpot v0.3 Pure-Core Multi-Target & Tee Demo ===\n");
     printf("App Display-List sizes (logical 512x288, semantic fonts):\n");
-    printf("  Static Chrome Cache (OP_CALL id=1) : %4u B\n", app.chrome_len);
-    printf("  Surface 0 (50 Hz Vectors/Horizon)  : %4u B\n", app.vec_len);
-    printf("  Surface 1 (10 Hz Cards/Gauges)     : %4u B\n\n", app.cards_len);
+    printf("  Static Chrome DL (OP_CALL id=1)    : %4u B\n", app.chrome_len);
+    printf("  Layer 0 DL (50 Hz Vectors/Horizon) : %4u B\n", app.vec_len);
+    printf("  Layer 1 DL (10 Hz Cards/Gauges)    : %4u B\n\n", app.cards_len);
 
     static uint32_t backdrop_512[FPV_HUD_W * FPV_HUD_H];
     static uint32_t preview_512[FPV_HUD_W * FPV_HUD_H];
@@ -224,9 +224,9 @@ int main(int argc, char **argv)
     example_cairo_drv_init(&cb, csurf, hd_w, hd_h);
     cb.draw_backdrop = cairo_sky_backdrop;
 
-    /* Caller-supplied 96 KB RX Arena (slots + 3 staging buffers for O(1) pointer swap!) */
+    /* Caller-supplied 96 KB RX Arena (unified DL/TEX pool + 2 staging buffers for O(1) swap!) */
     static uint8_t rx_arena[98304];
-    gsp_rx_cfg_t rcfg = { rx_arena, sizeof(rx_arena), 4096u, 4096u, 4u, 4u, 4u };
+    gsp_rx_cfg_t rcfg = { rx_arena, sizeof(rx_arena), 4096u, 4096u, 8u, 4u };
     gsp_wire_rx_t rx;
     gsp_wire_rx_init(&rx, &cb.base, &rcfg, NULL, NULL);
 
@@ -266,13 +266,13 @@ int main(int argc, char **argv)
     printf("[5] gsp_drv_tee Remote 1080p Cairo (MTU=256B, Arena=96KB)  -> %s\n\n", path);
 
     double avg_b = (double)sum5 / 5.0;
-    printf("Remote Wire Bandwidth (MTU=256B, CRC16 + FRAME_SYNC surface gen list):\n");
+    printf("Remote Wire Bandwidth (MTU=256B, 3-msg v0.3 OBJ/COMMIT/NACK):\n");
     printf("  Keyframe (connect/resync)          : %4u B (%2u pkts)\n", kf_bytes, kf_pkts);
     printf("  50 Hz vector-only frame (4 of 5)   : %4u B\n", vec_bytes);
     printf("  10 Hz vector + cards frame (1 of 5): %4u B\n", card_bytes);
     printf("  Sustained 50 Hz average            : %.1f B/frame = %.1f kbps\n", avg_b, avg_b * 50.0 * 8.0 / 1000.0);
-    printf("  RX Stats: frames=%u pkts_ok=%u bad_crc=%u (sizeof gsp_wire_rx_t = %zu B!)\n",
-           rx.frames_presented, rx.pkts_ok, rx.pkts_bad_crc, sizeof(rx));
+    printf("  RX Stats: frames=%u skipped=%u pkts_ok=%u stale=%u bad_crc=%u (sizeof gsp_wire_rx_t = %zu B!)\n",
+           rx.frames_presented, rx.frames_skipped, rx.pkts_ok, rx.pkts_stale, rx.pkts_bad_crc, sizeof(rx));
 #endif
     return 0;
 }
