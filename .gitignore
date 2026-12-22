@@ -1,0 +1,10 @@
+build/
+*.o
+*.a
+*.so
+*.out
+*.png
+*.ppm
+*.gsprec
+.DS_Store
+compile_commands.json
