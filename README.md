@@ -88,4 +88,4 @@ Terminal 2 (Minimal TX-only sender — links only `gsp_core + gsp_wire_tx`, 0 ra
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT + NO CLAUDE License (`MITNC-1.0`, SPDX: `LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).
