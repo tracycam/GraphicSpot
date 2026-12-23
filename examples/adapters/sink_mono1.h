@@ -50,7 +50,7 @@ static void ex_mono1_blend_span(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y
 static inline void example_sink_mono1_init(gsp_sink_t *s, uint8_t *fb_1bpp, uint16_t w, uint16_t h)
 {
     static const gsp_sink_ops_t k_ops = {
-        ex_mono1_pack, ex_mono1_clear_rect, ex_mono1_blend_span, ex_mono1_blend_px
+        ex_mono1_pack, ex_mono1_clear_rect, ex_mono1_blend_span, ex_mono1_blend_px, NULL
     };
     s->ops    = &k_ops;
     s->width  = w;

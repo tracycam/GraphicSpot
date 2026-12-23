@@ -222,7 +222,7 @@ static void y6uv_blend_span(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y,
 }
 
 static const gsp_sink_ops_t k_y6uv_ops = {
-    y6uv_pack, y6uv_clear_rect, y6uv_blend_span, y6uv_blend_px
+    y6uv_pack, y6uv_clear_rect, y6uv_blend_span, y6uv_blend_px, NULL
 };
 
 void example_sink_y6uv44a2_init(gsp_sink_t *s, ex_y6uv44a2_planes_t *planes, uint16_t w, uint16_t h)

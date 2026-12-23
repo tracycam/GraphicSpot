@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * Pixel-Format-Agnostic Sink Contract (4 Functions, Zero Intermediate ARGB)
+ * Pixel-Format-Agnostic Sink Contract (4 Required + 1 Optional Cov-Span)
  * ============================================================================ */
 
 typedef uint32_t gsp_native_col_t;
@@ -26,6 +26,10 @@ typedef struct {
     /* Blend single physical pixel (x, y) with coverage cov (0..255). */
     void (*blend_px)(gsp_sink_t *s, int32_t x, int32_t y,
                      gsp_native_col_t col, uint8_t cov, gsp_blend_t blend);
+    /* Optional (may be NULL): blend horizontal span [x0, x1) at row y with per-pixel
+     * coverage array cov[0 .. x1-x0-1]. Eliminates per-pixel indirect calls on AA edges. */
+    void (*blend_cov_span)(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y,
+                           gsp_native_col_t col, const uint8_t *cov, gsp_blend_t blend);
 } gsp_sink_ops_t;
 
 struct gsp_sink {

@@ -549,10 +549,73 @@ static void test_temporal_and_distributed_consistency(void)
     CHECK(evict_ok, "RX pool cleanly evicted unpinned DL slots across 12 dynamic IDs (max_dls=6)");
 }
 
+static void test_sw_fast_paths_and_cov_span(void)
+{
+    enum { W = 128, H = 96 };
+    static uint32_t fb_cov[W * H], fb_px[W * H];
+    static uint8_t  a8_icon[8 * 8];
+    for (int i = 0; i < 64; i++) a8_icon[i] = (uint8_t)((i * 4) & 0xFF);
+
+    uint8_t dl[1024];
+    gsp_enc_t e;
+    gsp_enc_init(&e, dl, sizeof(dl));
+    gsp_enc_rrect(&e, GSP_PX(4), GSP_PX(4), GSP_PX(56), GSP_PX(30), GSP_PX(6),
+                  0xC0102030u, GSP_PX(2), 0xFF38BDF8u);
+    /* Convex 90-deg flat arc centered at (64, 48), r=32: top arc [225..315 deg] */
+    gsp_enc_arc(&e, GSP_PX(64), GSP_PX(48), GSP_PX(34), GSP_PX(30), 2250, 900, 0xFFFBBF24u, false);
+    /* Reflex 270-deg round-cap arc */
+    gsp_enc_arc(&e, GSP_PX(104), GSP_PX(24), GSP_PX(16), GSP_PX(12), 1350, 2700, 0xFF34D399u, true);
+    /* Diagonal capsule + halo (below the arc antipode check pixels at y=71) */
+    gsp_enc_line_halo(&e, GSP_PX(10), GSP_PX(92), GSP_PX(118), GSP_PX(84),
+                      GSP_PX(3), 0xFF38BDF8u, GSP_PX(1), 0xFF040812u, true);
+    /* Outlined MONO1 text + A8 blit */
+    gsp_enc_text_cstr_outline(&e, GSP_FONT_MONO, GSP_PX(7), GSP_PX(64), GSP_PX(78),
+                              "HUD 50HZ", 0xFFFFFFFFu, 0xFF000000u, GSP_ALIGN_CENTER, GSP_VALIGN_TOP);
+    gsp_enc_blit(&e, 1u, GSP_PX(8), GSP_PX(44), GSP_PX(8), GSP_PX(8), 0xFF38BDF8u, NULL);
+
+    /* Render with blend_cov_span enabled */
+    gsp_sink_t s_cov;
+    gsp_sink_argb8888_init(&s_cov, fb_cov, W, H, W);
+    gsp_sw_drv_t sw1;
+    gsp_sw_drv_init(&sw1, &s_cov);
+    gsp_scene_t sc1;
+    gsp_scene_init(&sc1, W, H, &sw1.base);
+    gsp_scene_set_clear_color(&sc1, 0xFF08111Fu);
+    gsp_rect_t full = { 0, 0, W, H };
+    gsp_layer_create(&sc1, 0u, 0, full);
+    gsp_tex_set(&sc1, 1u, GSP_TEX_A8, 8u, 8u, a8_icon);
+    gsp_layer_submit(&sc1, 0u, 1u, dl, gsp_enc_len(&e));
+    gsp_scene_present(&sc1);
+
+    /* Render with blend_cov_span = NULL fallback */
+    gsp_sink_t s_px;
+    gsp_sink_argb8888_init(&s_px, fb_px, W, H, W);
+    gsp_sink_ops_t ops_no_cov = *s_px.ops;
+    ops_no_cov.blend_cov_span = NULL;
+    s_px.ops = &ops_no_cov;
+    gsp_sw_drv_t sw2;
+    gsp_sw_drv_init(&sw2, &s_px);
+    gsp_scene_t sc2;
+    gsp_scene_init(&sc2, W, H, &sw2.base);
+    gsp_scene_set_clear_color(&sc2, 0xFF08111Fu);
+    gsp_layer_create(&sc2, 0u, 0, full);
+    gsp_tex_set(&sc2, 1u, GSP_TEX_A8, 8u, 8u, a8_icon);
+    gsp_layer_submit(&sc2, 0u, 1u, dl, gsp_enc_len(&e));
+    gsp_scene_present(&sc2);
+
+    CHECK(memcmp(fb_cov, fb_px, sizeof(fb_cov)) == 0,
+          "blend_cov_span matches blend_px fallback bit-for-bit across all primitives");
+
+    /* Verify zero antipode ghost pixels opposite the [225..315 deg] flat arc (at 45/135 deg) */
+    CHECK(fb_cov[71 * W + 41] == 0xFF08111Fu && fb_cov[71 * W + 87] == 0xFF08111Fu,
+          "CSG half-plane flat arc produces zero antipode ghost pixels");
+}
+
 int main(void)
 {
     test_core_ir_utf8_and_validation();
     test_sw_primitives_scope_dirty_fonts_and_viewport();
+    test_sw_fast_paths_and_cov_span();
     test_temporal_and_distributed_consistency();
 
     printf("GraphicSpot v0.3 test suite: %d passed, %d failed\n", g_pass, g_fail);

@@ -68,7 +68,7 @@ static void ex_565_blend_span(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y,
 
 static inline void example_sink_rgb565_init(gsp_sink_t *s, uint16_t *fb, uint16_t w, uint16_t h)
 {
-    static const gsp_sink_ops_t k_ops = { ex_565_pack, ex_565_clear_rect, ex_565_blend_span, ex_565_blend_px };
+    static const gsp_sink_ops_t k_ops = { ex_565_pack, ex_565_clear_rect, ex_565_blend_span, ex_565_blend_px, NULL };
     s->ops = &k_ops; s->width = w; s->height = h; s->stride = w; s->fb = fb; s->aux = NULL;
 }
 

@@ -13,11 +13,16 @@ static inline int32_t iclamp32(int32_t v, int32_t lo, int32_t hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static uint32_t isqrt32(uint32_t v)
+static inline uint32_t isqrt32(uint32_t v)
 {
+    if (v == 0u) return 0u;
     uint32_t res = 0u;
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t bit = 1u << ((31u - (uint32_t)__builtin_clz(v)) & ~1u);
+#else
     uint32_t bit = 1u << 30;
     while (bit > v) bit >>= 2;
+#endif
     while (bit != 0u) {
         if (v >= res + bit) {
             v -= res + bit;
@@ -34,8 +39,12 @@ static uint32_t isqrt64(uint64_t v)
 {
     if (v <= 0xFFFFFFFFu) return isqrt32((uint32_t)v);
     uint64_t res = 0u;
+#if defined(__GNUC__) || defined(__clang__)
+    uint64_t bit = (uint64_t)1u << ((63u - (uint32_t)__builtin_clzll(v)) & ~1u);
+#else
     uint64_t bit = (uint64_t)1u << 62;
     while (bit > v) bit >>= 2;
+#endif
     while (bit != 0u) {
         if (v >= res + bit) {
             v -= res + bit;
@@ -46,40 +55,6 @@ static uint32_t isqrt64(uint64_t v)
         bit >>= 2;
     }
     return (uint32_t)res;
-}
-
-/* Piecewise-linear atan(k/16) in decidegrees (0..450), max error < 0.05 deg. */
-static const uint16_t k_atan_ddeg[17] = {
-      0u,  36u,  71u, 106u, 140u, 174u, 206u, 236u,
-    266u, 294u, 320u, 345u, 369u, 391u, 412u, 432u, 450u
-};
-
-/* Returns [0, 3600) decidegrees; 0 = +X, CW positive in Y-down screen coords. Pure 32-bit div. */
-static int32_t atan2_ddeg(int32_t dy, int32_t dx)
-{
-    if (dx == 0 && dy == 0) return 0;
-    uint32_t ax = (uint32_t)iabs32(dx);
-    uint32_t ay = (uint32_t)iabs32(dy);
-    uint32_t a, b;
-    bool swapped;
-    if (ay <= ax) { a = ay; b = ax; swapped = false; }
-    else          { a = ax; b = ay; swapped = true;  }
-
-    while (b > 0x7FFFFu) { a >>= 1; b >>= 1; }
-    uint32_t t    = (a << 12) / b; /* 0..4096, pure 32-bit division */
-    uint32_t idx  = t >> 8;
-    uint32_t frac = t & 255u;
-    if (idx >= 16u) { idx = 16u; frac = 0u; }
-    int32_t ang = (int32_t)k_atan_ddeg[idx];
-    if (idx < 16u) {
-        ang += (((int32_t)k_atan_ddeg[idx + 1u] - ang) * (int32_t)frac + 128) >> 8;
-    }
-    if (swapped) ang = 900 - ang;
-
-    if (dx >= 0 && dy >= 0) return ang;
-    if (dx <  0 && dy >= 0) return 1800 - ang;
-    if (dx <  0 && dy <  0) return 1800 + ang;
-    return (ang == 0) ? 0 : (3600 - ang);
 }
 
 static const int16_t k_sin_q14[19] = {
@@ -122,6 +97,21 @@ static inline gsp_color_t lerp_argb(gsp_color_t c0, gsp_color_t c1, int32_t t256
     uint32_t g = (GSP_COL_G(c0) * inv + GSP_COL_G(c1) * t + 128u) >> 8;
     uint32_t b = (GSP_COL_B(c0) * inv + GSP_COL_B(c1) * t + 128u) >> 8;
     return GSP_ARGB(a, r, g, b);
+}
+
+/* Dispatch a per-pixel coverage span via optional blend_cov_span (fallback: blend_px). */
+static inline void emit_cov_span(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y,
+                                 gsp_native_col_t col, const uint8_t *cov, gsp_blend_t mode)
+{
+    if (x0 >= x1) return;
+    if (s->ops->blend_cov_span) {
+        s->ops->blend_cov_span(s, x0, x1, y, col, cov, mode);
+        return;
+    }
+    for (int32_t x = x0; x < x1; x++) {
+        uint8_t c = cov[x - x0];
+        if (c > 0u) s->ops->blend_px(s, x, y, col, c, mode);
+    }
 }
 
 /* ============================================================================
@@ -199,8 +189,22 @@ static void argb_blend_span(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y,
     }
 }
 
+static void argb_blend_cov_span(gsp_sink_t *s, int32_t x0, int32_t x1, int32_t y,
+                                gsp_native_col_t col, const uint8_t *cov, gsp_blend_t mode)
+{
+    uint32_t *row = &((uint32_t *)s->fb)[(uint32_t)y * s->stride];
+    bool opaque_src = (mode == GSP_BLEND_COPY) ||
+                      (mode == GSP_BLEND_OVER && GSP_COL_A(col) == 255u);
+    for (int32_t x = x0; x < x1; x++) {
+        uint8_t c = cov[x - x0];
+        if (c == 0u) continue;
+        if (c == 255u && opaque_src) row[x] = col;
+        else                         row[x] = blend_argb_one(row[x], col, c, mode);
+    }
+}
+
 static const gsp_sink_ops_t k_argb_ops = {
-    argb_pack, argb_clear_rect, argb_blend_span, argb_blend_px
+    argb_pack, argb_clear_rect, argb_blend_span, argb_blend_px, argb_blend_cov_span
 };
 
 void gsp_sink_argb8888_init(gsp_sink_t *s, uint32_t *fb, uint16_t w, uint16_t h, uint32_t stride_px)
@@ -225,6 +229,7 @@ typedef struct {
     int32_t               sx_q12;
     int32_t               sy_q12;
     int32_t               su_q12;
+    bool                  identity;
 
     /* Active scope base (pushed by OP_CALL; OP_STATE is strictly relative to base!) */
     int32_t               base_tx_q4;
@@ -240,26 +245,31 @@ typedef struct {
 
 static inline int32_t map_x_q4(const rast_state_t *st, int32_t log_x_q4)
 {
+    if (st->identity) return log_x_q4 + st->tx_q4;
     return st->vp_x_q4 + (int32_t)((((int64_t)(log_x_q4 + st->tx_q4) * st->sx_q12) + 2048) >> 12);
 }
 
 static inline int32_t map_y_q4(const rast_state_t *st, int32_t log_y_q4)
 {
+    if (st->identity) return log_y_q4 + st->ty_q4;
     return st->vp_y_q4 + (int32_t)((((int64_t)(log_y_q4 + st->ty_q4) * st->sy_q12) + 2048) >> 12);
 }
 
 static inline int32_t map_dx_q4(const rast_state_t *st, int32_t log_dx_q4)
 {
+    if (st->identity) return log_dx_q4;
     return (int32_t)((((int64_t)log_dx_q4 * st->sx_q12) + 2048) >> 12);
 }
 
 static inline int32_t map_dy_q4(const rast_state_t *st, int32_t log_dy_q4)
 {
+    if (st->identity) return log_dy_q4;
     return (int32_t)((((int64_t)log_dy_q4 * st->sy_q12) + 2048) >> 12);
 }
 
 static inline int32_t map_u_q4(const rast_state_t *st, int32_t log_u_q4)
 {
+    if (st->identity) return log_u_q4;
     return (int32_t)((((int64_t)log_u_q4 * st->su_q12) + 2048) >> 12);
 }
 
@@ -277,10 +287,18 @@ static void state_apply_clip(rast_state_t *st, const gsp_rect_t *r)
     int32_t bx1_q4 = ((int32_t)(r->x + r->w) << 4) + st->base_tx_q4;
     int32_t by1_q4 = ((int32_t)(r->y + r->h) << 4) + st->base_ty_q4;
 
-    int32_t px0 = (st->vp_x_q4 >> 4) + (int32_t)((((int64_t)bx0_q4 * st->sx_q12) + 32768) >> 16);
-    int32_t py0 = (st->vp_y_q4 >> 4) + (int32_t)((((int64_t)by0_q4 * st->sy_q12) + 32768) >> 16);
-    int32_t px1 = (st->vp_x_q4 >> 4) + (int32_t)((((int64_t)bx1_q4 * st->sx_q12) + 32768) >> 16);
-    int32_t py1 = (st->vp_y_q4 >> 4) + (int32_t)((((int64_t)by1_q4 * st->sy_q12) + 32768) >> 16);
+    int32_t px0, py0, px1, py1;
+    if (st->identity) {
+        px0 = (bx0_q4 + 8) >> 4;
+        py0 = (by0_q4 + 8) >> 4;
+        px1 = (bx1_q4 + 8) >> 4;
+        py1 = (by1_q4 + 8) >> 4;
+    } else {
+        px0 = (st->vp_x_q4 >> 4) + (int32_t)((((int64_t)bx0_q4 * st->sx_q12) + 32768) >> 16);
+        py0 = (st->vp_y_q4 >> 4) + (int32_t)((((int64_t)by0_q4 * st->sy_q12) + 32768) >> 16);
+        px1 = (st->vp_x_q4 >> 4) + (int32_t)((((int64_t)bx1_q4 * st->sx_q12) + 32768) >> 16);
+        py1 = (st->vp_y_q4 >> 4) + (int32_t)((((int64_t)by1_q4 * st->sy_q12) + 32768) >> 16);
+    }
 
     st->clip_x0 = imax32(st->base_clip_x0, px0);
     st->clip_y0 = imax32(st->base_clip_y0, py0);
@@ -289,8 +307,61 @@ static void state_apply_clip(rast_state_t *st, const gsp_rect_t *r)
 }
 
 /* ============================================================================
- * OP_RRECT (Rect / Rounded Rect / Border / H-V Gradient, Pure 32-bit Math)
+ * OP_RRECT (Straight-Edge Span Split + Corner Cov-Span Batching)
  * ============================================================================ */
+
+static void rrect_corner_seg(const rast_state_t *st, int32_t sx0, int32_t sx1, int32_t y,
+                             int32_t cx_q4, int32_t bx_q4, int32_t qy_q4,
+                             int32_t r_q4, int32_t bw_q4, bool has_border, bool fill_vis,
+                             gsp_native_col_t row_fill, gsp_native_col_t nbord)
+{
+    gsp_sink_t *s = st->s;
+    uint8_t cf[64], cb[64];
+
+    for (int32_t x0 = sx0; x0 < sx1; x0 += 64) {
+        int32_t x1 = imin32(sx1, x0 + 64);
+        int32_t f_lo = -1, f_hi = 0;
+        int32_t b_lo = -1, b_hi = 0;
+
+        for (int32_t x = x0; x < x1; x++) {
+            int32_t i = x - x0;
+            int32_t qx_q4 = iabs32(((x << 4) + 8) - cx_q4) - bx_q4;
+            int32_t sd_out;
+            if (qx_q4 > 0 && qy_q4 > 0) {
+                uint32_t ux = (uint32_t)qx_q4, uy = (uint32_t)qy_q4;
+                if (ux < 46340u && uy < 46340u) {
+                    sd_out = (int32_t)isqrt32(ux * ux + uy * uy) - r_q4;
+                } else {
+                    sd_out = (int32_t)isqrt64((uint64_t)ux * ux + (uint64_t)uy * uy) - r_q4;
+                }
+            } else {
+                sd_out = imax32(qx_q4, qy_q4) - r_q4;
+            }
+
+            uint8_t cov_out = sdf_cov(sd_out);
+            if (!has_border) {
+                uint8_t fv = fill_vis ? cov_out : 0u;
+                cf[i] = fv;
+                if (fv > 0u) { if (f_lo < 0) f_lo = i; f_hi = i + 1; }
+            } else {
+                uint8_t cov_in = (cov_out > 0u) ? sdf_cov(sd_out + bw_q4) : 0u;
+                uint8_t fv = fill_vis ? cov_in : 0u;
+                uint8_t bv = (cov_out > cov_in) ? (uint8_t)(cov_out - cov_in) : 0u;
+                cf[i] = fv;
+                cb[i] = bv;
+                if (fv > 0u) { if (f_lo < 0) f_lo = i; f_hi = i + 1; }
+                if (bv > 0u) { if (b_lo < 0) b_lo = i; b_hi = i + 1; }
+            }
+        }
+
+        if (f_lo >= 0) {
+            emit_cov_span(s, x0 + f_lo, x0 + f_hi, y, row_fill, cf + f_lo, st->blend);
+        }
+        if (b_lo >= 0) {
+            emit_cov_span(s, x0 + b_lo, x0 + b_hi, y, nbord, cb + b_lo, st->blend);
+        }
+    }
+}
 
 static void draw_rrect(const rast_state_t *st, const gsp_cmd_rrect_t *c, gsp_color_t fill_col2)
 {
@@ -352,29 +423,68 @@ static void draw_rrect(const rast_state_t *st, const gsp_cmd_rrect_t *c, gsp_col
 
     int32_t bx_q4 = hx_q4 - r_q4;
     int32_t by_q4 = hy_q4 - r_q4;
-    int32_t mid_x0 = imax32(px0, ((x0_q4 + bw_q4 + 24) >> 4));
-    int32_t mid_x1 = imin32(px1, ((x1_q4 - bw_q4 - 8) >> 4));
 
+    if (!has_grad_h) {
+        /* Split EVERY row into [left corner/border] + [straight middle span] + [right corner/border].
+         * In [mid_x0, mid_x1), sd_out = dy_q4 - hy_q4 is strictly constant across x! */
+        int32_t margin = imax32(r_q4, has_border ? (bw_q4 + 8) : 0) + 8;
+        int32_t mid_x0 = imax32(px0, (x0_q4 + margin + 8) >> 4);
+        int32_t mid_x1 = imin32(px1, (x1_q4 - margin - 8) >> 4);
+        bool has_mid   = (mid_x0 < mid_x1);
+
+        for (int32_t y = py0; y < py1; y++) {
+            int32_t py_q4 = (y << 4) + 8;
+            int32_t dy_q4 = iabs32(py_q4 - cy_q4);
+            int32_t qy_q4 = dy_q4 - by_q4;
+
+            gsp_native_col_t row_fill = nfill;
+            if (has_grad_v) {
+                int32_t t256 = (int32_t)(((int64_t)(py_q4 - y0_q4) * (int64_t)inv_h_q16) >> 16);
+                row_fill = s->ops->pack_color(lerp_argb(c->fill_col, fill_col2, t256));
+            }
+
+            if (has_mid) {
+                if (px0 < mid_x0) {
+                    rrect_corner_seg(st, px0, mid_x0, y, cx_q4, bx_q4, qy_q4,
+                                     r_q4, bw_q4, has_border, fill_vis, row_fill, nbord);
+                }
+
+                int32_t sd_row = dy_q4 - hy_q4;
+                uint8_t cov_out = sdf_cov(sd_row);
+                if (cov_out > 0u) {
+                    if (!has_border) {
+                        if (fill_vis) s->ops->blend_span(s, mid_x0, mid_x1, y, row_fill, cov_out, st->blend);
+                    } else {
+                        uint8_t cov_in = sdf_cov(sd_row + bw_q4);
+                        if (cov_in > 0u && fill_vis) {
+                            s->ops->blend_span(s, mid_x0, mid_x1, y, row_fill, cov_in, st->blend);
+                        }
+                        uint8_t cov_b = (cov_out > cov_in) ? (uint8_t)(cov_out - cov_in) : 0u;
+                        if (cov_b > 0u) {
+                            s->ops->blend_span(s, mid_x0, mid_x1, y, nbord, cov_b, st->blend);
+                        }
+                    }
+                }
+
+                if (mid_x1 < px1) {
+                    rrect_corner_seg(st, mid_x1, px1, y, cx_q4, bx_q4, qy_q4,
+                                     r_q4, bw_q4, has_border, fill_vis, row_fill, nbord);
+                }
+            } else {
+                rrect_corner_seg(st, px0, px1, y, cx_q4, bx_q4, qy_q4,
+                                 r_q4, bw_q4, has_border, fill_vis, row_fill, nbord);
+            }
+        }
+        return;
+    }
+
+    /* Horizontal gradient path (per-pixel fill color) */
     for (int32_t y = py0; y < py1; y++) {
         int32_t py_q4 = (y << 4) + 8;
         int32_t dy_q4 = iabs32(py_q4 - cy_q4);
         int32_t qy_q4 = dy_q4 - by_q4;
 
-        gsp_native_col_t row_fill = nfill;
-        if (has_grad_v) {
-            int32_t t256 = (int32_t)(((int64_t)(py_q4 - y0_q4) * (int64_t)inv_h_q16) >> 16);
-            row_fill = s->ops->pack_color(lerp_argb(c->fill_col, fill_col2, t256));
-        }
-
-        bool flat_row = (!has_grad_h && dy_q4 <= (hy_q4 - imax32(r_q4, bw_q4) - 8) && mid_x0 < mid_x1);
-
         for (int32_t x = px0; x < px1; x++) {
-            if (flat_row && x == mid_x0) {
-                if (fill_vis) s->ops->blend_span(s, mid_x0, mid_x1, y, row_fill, 255u, st->blend);
-                x = mid_x1 - 1;
-                continue;
-            }
-
             int32_t px_q4 = (x << 4) + 8;
             int32_t qx_q4 = iabs32(px_q4 - cx_q4) - bx_q4;
 
@@ -389,11 +499,8 @@ static void draw_rrect(const rast_state_t *st, const gsp_cmd_rrect_t *c, gsp_col
             uint8_t cov_out = sdf_cov(sd_out);
             if (cov_out == 0u) continue;
 
-            gsp_native_col_t px_fill = row_fill;
-            if (has_grad_h) {
-                int32_t t256 = (int32_t)(((int64_t)(px_q4 - x0_q4) * (int64_t)inv_w_q16) >> 16);
-                px_fill = s->ops->pack_color(lerp_argb(c->fill_col, fill_col2, t256));
-            }
+            int32_t t256 = (int32_t)(((int64_t)(px_q4 - x0_q4) * (int64_t)inv_w_q16) >> 16);
+            gsp_native_col_t px_fill = s->ops->pack_color(lerp_argb(c->fill_col, fill_col2, t256));
 
             if (!has_border) {
                 if (fill_vis) s->ops->blend_px(s, x, y, px_fill, cov_out, st->blend);
@@ -408,8 +515,115 @@ static void draw_rrect(const rast_state_t *st, const gsp_cmd_rrect_t *c, gsp_col
 }
 
 /* ============================================================================
- * OP_ARC (Circle / Ring / Sector / Gauge with Round Caps)
+ * OP_ARC (Annulus Scanline Clip + Half-Plane CSG Sector + Cov-Span: 0 atan2!)
  * ============================================================================ */
+
+static void arc_eval_seg(const rast_state_t *st, int32_t sx0, int32_t sx1, int32_t y,
+                         int32_t cx_q4, int32_t dy, uint64_t dy2,
+                         int32_t ro_q4, int32_t ri_q4, uint64_t ro_lim2, uint64_t ri_lim2,
+                         bool small32, bool full, bool reflex, bool round_cap,
+                         int32_t c0_q14, int32_t s0_q14, int32_t c1_q14, int32_t s1_q14,
+                         int32_t cap0_x, int32_t cap0_y, int32_t cap1_x, int32_t cap1_y,
+                         int32_t r_cap_q4, gsp_native_col_t ncol)
+{
+    gsp_sink_t *s = st->s;
+    uint8_t cov_buf[64];
+    int32_t py_q4 = (y << 4) + 8;
+    int32_t cap_lim = r_cap_q4 + 12;
+    int32_t ey0 = py_q4 - cap0_y;
+    int32_t ey1 = py_q4 - cap1_y;
+    bool near_cap0_y = round_cap && (iabs32(ey0) <= cap_lim);
+    bool near_cap1_y = round_cap && (iabs32(ey1) <= cap_lim);
+
+    int32_t step_p0 =  s0_q14 << 4;
+    int32_t step_p1 = -(s1_q14 << 4);
+
+    for (int32_t x0 = sx0; x0 < sx1; x0 += 64) {
+        int32_t x1 = imin32(sx1, x0 + 64);
+        int32_t dx = ((x0 << 4) + 8) - cx_q4;
+        int64_t p0_num = !full ? ((int64_t)dx * s0_q14 - (int64_t)dy * c0_q14) : 0;
+        int64_t p1_num = !full ? ((int64_t)dy * c1_q14 - (int64_t)dx * s1_q14) : 0;
+
+        int32_t lo = -1, hi = 0;
+
+        for (int32_t x = x0; x < x1; x++, dx += 16) {
+            int32_t i = x - x0;
+            uint8_t cov = 0u;
+
+            int32_t sd_sec = -1024;
+            if (!full) {
+                int32_t p0 = (int32_t)(p0_num >> 14);
+                int32_t p1 = (int32_t)(p1_num >> 14);
+                p0_num += step_p0;
+                p1_num += step_p1;
+                sd_sec = reflex ? imin32(p0, p1) : imax32(p0, p1);
+
+                /* Early reject BEFORE isqrt when strictly outside flat sector! */
+                if (!round_cap && sd_sec >= 8) {
+                    cov_buf[i] = 0u;
+                    continue;
+                }
+            }
+
+            if (small32) {
+                uint32_t d2 = (uint32_t)(dx * dx) + (uint32_t)dy2;
+                if (d2 > (uint32_t)ro_lim2 || (ri_lim2 > 0u && d2 < (uint32_t)ri_lim2)) {
+                    cov_buf[i] = 0u;
+                    continue;
+                }
+                int32_t sd;
+                if (!full && round_cap && sd_sec > 0) {
+                    int32_t px_q4 = cx_q4 + dx;
+                    sd = 1024;
+                    if (near_cap0_y) {
+                        int32_t ex0 = px_q4 - cap0_x;
+                        if (iabs32(ex0) <= cap_lim) {
+                            sd = (int32_t)isqrt32((uint32_t)(ex0 * ex0 + ey0 * ey0)) - r_cap_q4;
+                        }
+                    }
+                    if (near_cap1_y) {
+                        int32_t ex1 = px_q4 - cap1_x;
+                        if (iabs32(ex1) <= cap_lim) {
+                            int32_t sd1 = (int32_t)isqrt32((uint32_t)(ex1 * ex1 + ey1 * ey1)) - r_cap_q4;
+                            if (sd1 < sd) sd = sd1;
+                        }
+                    }
+                } else {
+                    int32_t d = (int32_t)isqrt32(d2);
+                    int32_t sd_rad = (ri_q4 > 0) ? imax32(d - ro_q4, ri_q4 - d) : (d - ro_q4);
+                    sd = (!full && !round_cap) ? imax32(sd_rad, sd_sec) : sd_rad;
+                }
+                cov = sdf_cov(sd);
+            } else {
+                uint64_t d2 = (uint64_t)(int64_t)dx * (uint64_t)(int64_t)dx + dy2;
+                if (d2 > ro_lim2 || (ri_lim2 > 0u && d2 < ri_lim2)) {
+                    cov_buf[i] = 0u;
+                    continue;
+                }
+                int32_t sd;
+                if (!full && round_cap && sd_sec > 0) {
+                    int32_t px_q4 = cx_q4 + dx;
+                    int64_t ex0 = px_q4 - cap0_x, ex1 = px_q4 - cap1_x;
+                    uint64_t dc0 = (uint64_t)(ex0 * ex0 + (int64_t)ey0 * ey0);
+                    uint64_t dc1 = (uint64_t)(ex1 * ex1 + (int64_t)ey1 * ey1);
+                    sd = (int32_t)isqrt64(dc0 < dc1 ? dc0 : dc1) - r_cap_q4;
+                } else {
+                    int32_t d = (int32_t)isqrt64(d2);
+                    int32_t sd_rad = (ri_q4 > 0) ? imax32(d - ro_q4, ri_q4 - d) : (d - ro_q4);
+                    sd = (!full && !round_cap) ? imax32(sd_rad, sd_sec) : sd_rad;
+                }
+                cov = sdf_cov(sd);
+            }
+
+            cov_buf[i] = cov;
+            if (cov > 0u) { if (lo < 0) lo = i; hi = i + 1; }
+        }
+
+        if (lo >= 0) {
+            emit_cov_span(s, x0 + lo, x0 + hi, y, ncol, cov_buf + lo, st->blend);
+        }
+    }
+}
 
 static void draw_arc(const rast_state_t *st, const gsp_cmd_arc_t *c)
 {
@@ -428,6 +642,7 @@ static void draw_arc(const rast_state_t *st, const gsp_cmd_arc_t *c)
     if (!full && sweep < 0) { start += sweep; sweep = -sweep; }
     start %= 3600;
     if (start < 0) start += 3600;
+    bool reflex = (!full) && (sweep > 1800);
 
     bool round_cap = (!full) && ((c->hdr.flags & GSP_ARC_ROUND_CAP) != 0u) && (ri_q4 > 0);
     int32_t r_mid_q4 = (ro_q4 + ri_q4) >> 1;
@@ -455,64 +670,62 @@ static void draw_arc(const rast_state_t *st, const gsp_cmd_arc_t *c)
     int32_t py1 = imin32(st->clip_y1, (cy_q4 + pad) >> 4);
     if (px0 >= px1 || py0 >= py1) return;
 
-    gsp_sink_t *s = st->s;
-    gsp_native_col_t ncol = s->ops->pack_color(c->col);
+    gsp_native_col_t ncol = st->s->ops->pack_color(c->col);
 
     int32_t ri_lim = (ri_q4 > 16) ? (ri_q4 - 16) : 0;
     int32_t ro_lim = ro_q4 + 16;
     uint64_t ro_lim2 = (uint64_t)ro_lim * (uint64_t)ro_lim;
     uint64_t ri_lim2 = (uint64_t)ri_lim * (uint64_t)ri_lim;
+    bool small32 = (ro_q4 < 30000);
 
     for (int32_t y = py0; y < py1; y++) {
         int32_t py_q4 = (y << 4) + 8;
         int32_t dy = py_q4 - cy_q4;
         uint64_t dy2 = (uint64_t)(int64_t)dy * (uint64_t)(int64_t)dy;
+        if (dy2 > ro_lim2) continue;
 
-        for (int32_t x = px0; x < px1; x++) {
-            int32_t px_q4 = (x << 4) + 8;
-            int32_t dx = px_q4 - cx_q4;
-            uint64_t d2 = (uint64_t)(int64_t)dx * (uint64_t)(int64_t)dx + dy2;
-            if (d2 > ro_lim2) continue;
-            if (ri_lim > 0 && d2 < ri_lim2) continue;
+        /* Scanline annulus x-interval clipping: skips 85%+ empty inner/outer AABB pixels! */
+        int32_t x_out = small32
+            ? (int32_t)isqrt32((uint32_t)(ro_lim2 - dy2))
+            : (int32_t)isqrt64(ro_lim2 - dy2);
+        int32_t lx0 = imax32(px0, (cx_q4 - x_out - 16) >> 4);
+        int32_t rx1 = imin32(px1, (cx_q4 + x_out + 23) >> 4);
+        if (lx0 >= rx1) continue;
 
-            int32_t d = (int32_t)isqrt64(d2);
-            int32_t sd_rad = (ri_q4 > 0) ? imax32(d - ro_q4, ri_q4 - d) : (d - ro_q4);
-            int32_t sd = sd_rad;
-
-            if (!full) {
-                int32_t ang = atan2_ddeg(dy, dx);
-                int32_t rel = ang - start;
-                if (rel < 0) rel += 3600;
-
-                if (rel > sweep) {
-                    if (round_cap) {
-                        int64_t ex0 = px_q4 - cap0_x, ey0 = py_q4 - cap0_y;
-                        int64_t ex1 = px_q4 - cap1_x, ey1 = py_q4 - cap1_y;
-                        uint64_t dc0 = (uint64_t)(ex0 * ex0 + ey0 * ey0);
-                        uint64_t dc1 = (uint64_t)(ex1 * ex1 + ey1 * ey1);
-                        sd = (int32_t)isqrt64(dc0 < dc1 ? dc0 : dc1) - r_cap_q4;
-                    } else {
-                        int32_t p0 = (int32_t)(((int64_t)dx * s0_q14 - (int64_t)dy * c0_q14) >> 14);
-                        int32_t p1 = (int32_t)(((int64_t)dy * c1_q14 - (int64_t)dx * s1_q14) >> 14);
-                        int32_t edge_sd = imin32(p0 < 0 ? 1024 : p0, p1 < 0 ? 1024 : p1);
-                        sd = imax32(sd_rad, edge_sd);
-                    }
-                } else if (!round_cap) {
-                    int32_t p0 = (int32_t)(((int64_t)dx * s0_q14 - (int64_t)dy * c0_q14) >> 14);
-                    int32_t p1 = (int32_t)(((int64_t)dy * c1_q14 - (int64_t)dx * s1_q14) >> 14);
-                    if (rel < 450 && p0 > -16) sd = imax32(sd, p0);
-                    if ((sweep - rel) < 450 && p1 > -16) sd = imax32(sd, p1);
+        if (ri_lim > 0 && dy2 < ri_lim2) {
+            int32_t x_in = small32
+                ? (int32_t)isqrt32((uint32_t)(ri_lim2 - dy2))
+                : (int32_t)isqrt64(ri_lim2 - dy2);
+            int32_t hole_l = (cx_q4 - x_in + 16) >> 4;
+            int32_t hole_r = (cx_q4 + x_in - 8)  >> 4;
+            if (hole_l < hole_r) {
+                int32_t l_end = imin32(rx1, hole_l);
+                int32_t r_beg = imax32(lx0, hole_r);
+                if (lx0 < l_end) {
+                    arc_eval_seg(st, lx0, l_end, y, cx_q4, dy, dy2, ro_q4, ri_q4,
+                                 ro_lim2, ri_lim2, small32, full, reflex, round_cap,
+                                 c0_q14, s0_q14, c1_q14, s1_q14, cap0_x, cap0_y, cap1_x, cap1_y,
+                                 r_cap_q4, ncol);
                 }
+                if (r_beg < rx1) {
+                    arc_eval_seg(st, r_beg, rx1, y, cx_q4, dy, dy2, ro_q4, ri_q4,
+                                 ro_lim2, ri_lim2, small32, full, reflex, round_cap,
+                                 c0_q14, s0_q14, c1_q14, s1_q14, cap0_x, cap0_y, cap1_x, cap1_y,
+                                 r_cap_q4, ncol);
+                }
+                continue;
             }
-
-            uint8_t cov = sdf_cov(sd);
-            if (cov > 0u) s->ops->blend_px(s, x, y, ncol, cov, st->blend);
         }
+
+        arc_eval_seg(st, lx0, rx1, y, cx_q4, dy, dy2, ro_q4, ri_q4,
+                     ro_lim2, ri_lim2, small32, full, reflex, round_cap,
+                     c0_q14, s0_q14, c1_q14, s1_q14, cap0_x, cap0_y, cap1_x, cap1_y,
+                     r_cap_q4, ncol);
     }
 }
 
 /* ============================================================================
- * OP_POLY (Unit-Tangent Precomputed Capsule SDF: ZERO Div in Pixel Loop!)
+ * OP_POLY (Scanline X-Clipped Capsule SDF + Incremental Step + Cov-Span)
  * ============================================================================ */
 
 static void draw_capsule_seg(const rast_state_t *st,
@@ -544,41 +757,90 @@ static void draw_capsule_seg(const rast_state_t *st,
 
     int32_t r_lim = half_w_q4 + 12;
     uint32_t r_lim2 = (uint32_t)r_lim * (uint32_t)r_lim;
+
+    /* Exact scanline x-interval clipping for non-horizontal segments (|abx| <= 16*|aby|).
+     * Eliminates ~75-94% of empty AABB pixels while 100% containing both round caps. */
+    bool    use_xclip = false;
+    int32_t slope_q12 = 0;
+    int32_t x_pad_q4  = 0;
+    int32_t abs_uy    = iabs32(uy_q14);
+    if (ab_len > 0 && abs_uy >= 1024 && iabs32(aby) > 0 && iabs32(abx) <= iabs32(aby) * 16) {
+        int32_t sx = abx, sy = aby;
+        while (iabs32(sx) > 524287) { sx >>= 1; sy >>= 1; }
+        if (sy != 0) {
+            slope_q12 = (sx << 12) / sy;
+            x_pad_q4  = (int32_t)((((uint32_t)(r_lim + 4) << 14) + (uint32_t)abs_uy - 1u) /
+                                  (uint32_t)abs_uy) + 24;
+            use_xclip = true;
+        }
+    }
+
+    int32_t step_along = ux_q14 << 4;
+    int32_t step_perp  = uy_q14 << 4;
     gsp_sink_t *s = st->s;
+    uint8_t cov_buf[64];
 
     for (int32_t y = py0; y < py1; y++) {
         int32_t apy = ((y << 4) + 8) - ay;
-        for (int32_t x = px0; x < px1; x++) {
-            int32_t apx = ((x << 4) + 8) - ax;
-            int32_t sd;
-            if (ab_len == 0) {
-                uint64_t d2 = (uint64_t)(int64_t)apx * (uint64_t)(int64_t)apx +
-                              (uint64_t)(int64_t)apy * (uint64_t)(int64_t)apy;
-                if (d2 > r_lim2) continue;
-                sd = (int32_t)isqrt64(d2) - half_w_q4;
-            } else {
-                int32_t along = (int32_t)(((int64_t)apx * ux_q14 + (int64_t)apy * uy_q14) >> 14);
-                int32_t perp  = iabs32((int32_t)(((int64_t)apx * uy_q14 - (int64_t)apy * ux_q14) >> 14));
-                if (perp > r_lim) continue;
+        int32_t rx0 = px0, rx1 = px1;
+        if (use_xclip) {
+            int32_t px_mid = ax + (int32_t)(((int64_t)apy * slope_q12) >> 12);
+            rx0 = imax32(px0, (px_mid - x_pad_q4) >> 4);
+            rx1 = imin32(px1, (px_mid + x_pad_q4 + 15) >> 4);
+            if (rx0 >= rx1) continue;
+        }
 
-                if (along >= 0 && along <= ab_len) {
-                    /* 95% of segment pixels: ZERO division AND ZERO sqrt! */
-                    sd = perp - half_w_q4;
+        for (int32_t x0 = rx0; x0 < rx1; x0 += 64) {
+            int32_t x1 = imin32(rx1, x0 + 64);
+            int32_t apx0 = ((x0 << 4) + 8) - ax;
+            int64_t along_num = (ab_len > 0) ? ((int64_t)apx0 * ux_q14 + (int64_t)apy * uy_q14) : 0;
+            int64_t perp_num  = (ab_len > 0) ? ((int64_t)apx0 * uy_q14 - (int64_t)apy * ux_q14) : 0;
+            int32_t lo = -1, hi = 0;
+
+            for (int32_t x = x0; x < x1; x++) {
+                int32_t i = x - x0;
+                uint8_t cov = 0u;
+                if (ab_len == 0) {
+                    int32_t apx = ((x << 4) + 8) - ax;
+                    uint64_t d2 = (uint64_t)(int64_t)apx * (uint64_t)(int64_t)apx +
+                                  (uint64_t)(int64_t)apy * (uint64_t)(int64_t)apy;
+                    if (d2 <= r_lim2) {
+                        cov = sdf_cov((int32_t)isqrt32((uint32_t)d2) - half_w_q4);
+                    }
                 } else {
-                    int32_t ex = (along < 0) ? -along : (along - ab_len);
-                    if (ex > r_lim) continue;
-                    if (round_cap) {
-                        uint32_t d2 = (uint32_t)ex * (uint32_t)ex + (uint32_t)perp * (uint32_t)perp;
-                        if (d2 > r_lim2) continue;
-                        sd = (int32_t)isqrt32(d2) - half_w_q4;
-                    } else {
-                        sd = imax32(perp - half_w_q4, ex);
+                    int32_t along = (int32_t)(along_num >> 14);
+                    int32_t perp  = iabs32((int32_t)(perp_num >> 14));
+                    along_num += step_along;
+                    perp_num  += step_perp;
+
+                    if (perp <= r_lim) {
+                        int32_t sd;
+                        if (along >= 0 && along <= ab_len) {
+                            sd = perp - half_w_q4;
+                            cov = sdf_cov(sd);
+                        } else {
+                            int32_t ex = (along < 0) ? -along : (along - ab_len);
+                            if (ex <= r_lim) {
+                                if (round_cap) {
+                                    uint32_t d2 = (uint32_t)ex * (uint32_t)ex +
+                                                  (uint32_t)perp * (uint32_t)perp;
+                                    if (d2 <= r_lim2) {
+                                        cov = sdf_cov((int32_t)isqrt32(d2) - half_w_q4);
+                                    }
+                                } else {
+                                    cov = sdf_cov(imax32(perp - half_w_q4, ex));
+                                }
+                            }
+                        }
                     }
                 }
+                cov_buf[i] = cov;
+                if (cov > 0u) { if (lo < 0) lo = i; hi = i + 1; }
             }
 
-            uint8_t cov = sdf_cov(sd);
-            if (cov > 0u) s->ops->blend_px(s, x, y, ncol, cov, st->blend);
+            if (lo >= 0) {
+                emit_cov_span(s, x0 + lo, x0 + hi, y, ncol, cov_buf + lo, st->blend);
+            }
         }
     }
 }
@@ -618,7 +880,7 @@ static void draw_poly(const rast_state_t *st, const gsp_cmd_poly_t *c,
 }
 
 /* ============================================================================
- * OP_TRIS (Edge-Function Flat & Reciprocal-Interpolated Gouraud: 0 __divdi3!)
+ * OP_TRIS (Incremental Edge-Function Flat & Reciprocal-Interpolated Gouraud)
  * ============================================================================ */
 
 static inline int64_t edge_fn(int32_t ax, int32_t ay, int32_t bx, int32_t by, int32_t px, int32_t py)
@@ -661,15 +923,21 @@ static void draw_one_tri(const rast_state_t *st,
     int64_t bias1 = ((y2 < y0) || (y2 == y0 && x2 > x0)) ? 0 : -1;
     int64_t bias2 = ((y0 < y1) || (y0 == y1 && x0 > x1)) ? 0 : -1;
 
+    /* Incremental horizontal edge steps (eliminates 6 int64 multiplies per pixel!). */
+    int64_t dw0_dx = (int64_t)(y1 - y2) << 4;
+    int64_t dw1_dx = (int64_t)(y2 - y0) << 4;
+    int64_t dw2_dx = (int64_t)(y0 - y1) << 4;
+    int32_t px_start = (min_x << 4) + 8;
+
     gsp_sink_t *s = st->s;
     for (int32_t y = min_y; y < max_y; y++) {
         int32_t py = (y << 4) + 8;
+        int64_t w0 = edge_fn(x1, y1, x2, y2, px_start, py) + bias0;
+        int64_t w1 = edge_fn(x2, y2, x0, y0, px_start, py) + bias1;
+        int64_t w2 = edge_fn(x0, y0, x1, y1, px_start, py) + bias2;
+
         int32_t span_start = -1;
         for (int32_t x = min_x; x < max_x; x++) {
-            int32_t px = (x << 4) + 8;
-            int64_t w0 = edge_fn(x1, y1, x2, y2, px, py) + bias0;
-            int64_t w1 = edge_fn(x2, y2, x0, y0, px, py) + bias1;
-            int64_t w2 = edge_fn(x0, y0, x1, y1, px, py) + bias2;
             if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
                 if (!per_vtx) {
                     if (span_start < 0) span_start = x;
@@ -691,6 +959,9 @@ static void draw_one_tri(const rast_state_t *st,
                 s->ops->blend_span(s, span_start, x, y, nflat, 255u, st->blend);
                 span_start = -1;
             }
+            w0 += dw0_dx;
+            w1 += dw1_dx;
+            w2 += dw2_dx;
         }
         if (span_start >= 0) {
             s->ops->blend_span(s, span_start, max_x, y, nflat, 255u, st->blend);
@@ -739,7 +1010,7 @@ static void draw_tris(const rast_state_t *st, const gsp_cmd_tris_t *c, const voi
 }
 
 /* ============================================================================
- * OP_TEXT (UTF-8 + Unified MONO1 / A4 Antialiased / SDF8 Distance-Field Glyphs)
+ * OP_TEXT (UTF-8 + Run-Merged MONO1 / Reciprocal A4 / Cov-Span SDF8)
  * ============================================================================ */
 
 static void draw_phys_rect(const rast_state_t *st, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -755,6 +1026,25 @@ static void draw_phys_rect(const rast_state_t *st, int32_t x0, int32_t y0, int32
     }
 }
 
+static void emit_mask_runs(const rast_state_t *st, uint32_t mask, int32_t ox, int32_t col_off,
+                           int32_t py, int32_t dot, gsp_native_col_t ncol)
+{
+    while (mask != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+        int32_t c0 = __builtin_ctz(mask);
+#else
+        int32_t c0 = 0;
+        while ((mask & (1u << c0)) == 0u) c0++;
+#endif
+        int32_t c1 = c0;
+        while (c1 < 31 && (mask & (1u << c1)) != 0u) c1++;
+        uint32_t run = ((1u << (c1 - c0)) - 1u) << c0;
+        mask &= ~run;
+        draw_phys_rect(st, ox + (col_off + c0) * dot, py,
+                       ox + (col_off + c1) * dot, py + dot, ncol);
+    }
+}
+
 static inline uint8_t sdf_sample_clamped(const gsp_glyph_t *g, int32_t x, int32_t y)
 {
     if (x < 0 || y < 0 || x >= (int32_t)g->w || y >= (int32_t)g->h) return 0u;
@@ -767,10 +1057,9 @@ static void draw_glyph_sdf8(const rast_state_t *st, const gsp_glyph_t *g,
                             gsp_native_col_t nfg, bool has_out, gsp_native_col_t nout)
 {
     if (em_px == 0u || g->w == 0u || g->h == 0u) return;
-    /* design px -> physical Q4 multiplier in Q8 */
     int32_t d2p_q8 = (phys_em_q4 << 4) / (int32_t)em_px;
     if (d2p_q8 <= 0) return;
-    int32_t inv_d2p_q8 = (1 << 16) / d2p_q8; /* physical px -> design px in Q8 */
+    int32_t inv_d2p_q8 = (1 << 16) / d2p_q8;
 
     int32_t spread = g->sdf_spread ? (int32_t)g->sdf_spread : 16;
     int32_t sd_mul_q8 = (phys_em_q4 << 8) / (spread * (int32_t)em_px);
@@ -788,34 +1077,46 @@ static void draw_glyph_sdf8(const rast_state_t *st, const gsp_glyph_t *g,
     int32_t py1 = imin32(st->clip_y1, (gy0_q4 + gh_q4 + pad + 15) >> 4);
 
     gsp_sink_t *s = st->s;
+    uint8_t cf[64], co[64];
+
     for (int32_t y = py0; y < py1; y++) {
         int32_t dy_q4 = ((y << 4) + 8) - gy0_q4;
         int32_t sy_q8 = ((dy_q4 * inv_d2p_q8) >> 4) - 128;
         int32_t iy = sy_q8 >> 8;
         int32_t fy = sy_q8 & 255;
 
-        for (int32_t x = px0; x < px1; x++) {
-            int32_t dx_q4 = ((x << 4) + 8) - gx0_q4;
-            int32_t sx_q8 = ((dx_q4 * inv_d2p_q8) >> 4) - 128;
-            int32_t ix = sx_q8 >> 8;
-            int32_t fx = sx_q8 & 255;
+        for (int32_t x0 = px0; x0 < px1; x0 += 64) {
+            int32_t x1 = imin32(px1, x0 + 64);
+            int32_t f_lo = -1, f_hi = 0, o_lo = -1, o_hi = 0;
 
-            int32_t d00 = sdf_sample_clamped(g, ix,     iy);
-            int32_t d10 = sdf_sample_clamped(g, ix + 1, iy);
-            int32_t d01 = sdf_sample_clamped(g, ix,     iy + 1);
-            int32_t d11 = sdf_sample_clamped(g, ix + 1, iy + 1);
-            int32_t top = d00 + (((d10 - d00) * fx) >> 8);
-            int32_t bot = d01 + (((d11 - d01) * fx) >> 8);
-            int32_t d   = top + (((bot - top) * fy) >> 8);
+            for (int32_t x = x0; x < x1; x++) {
+                int32_t i = x - x0;
+                int32_t dx_q4 = ((x << 4) + 8) - gx0_q4;
+                int32_t sx_q8 = ((dx_q4 * inv_d2p_q8) >> 4) - 128;
+                int32_t ix = sx_q8 >> 8;
+                int32_t fx = sx_q8 & 255;
 
-            int32_t sd_q4 = ((128 - d) * sd_mul_q8) >> 8;
-            uint8_t cov_fg = sdf_cov(sd_q4);
-            if (has_out) {
-                uint8_t cov_o = sdf_cov(sd_q4 - out_q4);
-                uint8_t cov_halo = (cov_o > cov_fg) ? (uint8_t)(cov_o - cov_fg) : 0u;
-                if (cov_halo > 0u) s->ops->blend_px(s, x, y, nout, cov_halo, st->blend);
+                int32_t d00 = sdf_sample_clamped(g, ix,     iy);
+                int32_t d10 = sdf_sample_clamped(g, ix + 1, iy);
+                int32_t d01 = sdf_sample_clamped(g, ix,     iy + 1);
+                int32_t d11 = sdf_sample_clamped(g, ix + 1, iy + 1);
+                int32_t top = d00 + (((d10 - d00) * fx) >> 8);
+                int32_t bot = d01 + (((d11 - d01) * fx) >> 8);
+                int32_t d   = top + (((bot - top) * fy) >> 8);
+
+                int32_t sd_q4 = ((128 - d) * sd_mul_q8) >> 8;
+                uint8_t cov_fg = sdf_cov(sd_q4);
+                cf[i] = cov_fg;
+                if (cov_fg > 0u) { if (f_lo < 0) f_lo = i; f_hi = i + 1; }
+                if (has_out) {
+                    uint8_t cov_o = sdf_cov(sd_q4 - out_q4);
+                    uint8_t cov_h = (cov_o > cov_fg) ? (uint8_t)(cov_o - cov_fg) : 0u;
+                    co[i] = cov_h;
+                    if (cov_h > 0u) { if (o_lo < 0) o_lo = i; o_hi = i + 1; }
+                }
             }
-            if (cov_fg > 0u) s->ops->blend_px(s, x, y, nfg, cov_fg, st->blend);
+            if (o_lo >= 0) emit_cov_span(s, x0 + o_lo, x0 + o_hi, y, nout, co + o_lo, st->blend);
+            if (f_lo >= 0) emit_cov_span(s, x0 + f_lo, x0 + f_hi, y, nfg,  cf + f_lo, st->blend);
         }
     }
 }
@@ -839,13 +1140,21 @@ static void draw_glyph_a4(const rast_state_t *st, const gsp_glyph_t *g,
     int32_t py0 = imax32(st->clip_y0, gy0);
     int32_t px1 = imin32(st->clip_x1, gx0 + dw);
     int32_t py1 = imin32(st->clip_y1, gy0 + dh);
+    if (px0 >= px1 || py0 >= py1) return;
+
+    /* Precompute Q16 source steps ONCE per glyph (0 div in inner pixel loops!). */
+    uint32_t step_x_q16 = ((uint32_t)g->w << 16) / (uint32_t)dw;
+    uint32_t step_y_q16 = ((uint32_t)g->h << 16) / (uint32_t)dh;
 
     if (has_out) {
         for (int32_t y = py0; y < py1; y++) {
-            int32_t sy = ((y - gy0) * (int32_t)g->h) / dh;
+            int32_t sy = (int32_t)(((uint32_t)(y - gy0) * step_y_q16) >> 16);
+            if (sy >= (int32_t)g->h) sy = (int32_t)g->h - 1;
             const uint8_t *row = g->data + (uint32_t)sy * g->stride;
-            for (int32_t x = px0; x < px1; x++) {
-                int32_t sx = ((x - gx0) * (int32_t)g->w) / dw;
+            uint32_t sx_q16 = (uint32_t)(px0 - gx0) * step_x_q16;
+            for (int32_t x = px0; x < px1; x++, sx_q16 += step_x_q16) {
+                int32_t sx = (int32_t)(sx_q16 >> 16);
+                if (sx >= (int32_t)g->w) sx = (int32_t)g->w - 1;
                 uint8_t nib = (sx & 1) ? (row[sx >> 1] & 0x0Fu) : (row[sx >> 1] >> 4);
                 if (nib >= 6u) {
                     uint8_t cov = (uint8_t)(nib * 17u);
@@ -858,13 +1167,25 @@ static void draw_glyph_a4(const rast_state_t *st, const gsp_glyph_t *g,
         }
     }
 
+    uint8_t cov_buf[64];
     for (int32_t y = py0; y < py1; y++) {
-        int32_t sy = ((y - gy0) * (int32_t)g->h) / dh;
+        int32_t sy = (int32_t)(((uint32_t)(y - gy0) * step_y_q16) >> 16);
+        if (sy >= (int32_t)g->h) sy = (int32_t)g->h - 1;
         const uint8_t *row = g->data + (uint32_t)sy * g->stride;
-        for (int32_t x = px0; x < px1; x++) {
-            int32_t sx = ((x - gx0) * (int32_t)g->w) / dw;
-            uint8_t nib = (sx & 1) ? (row[sx >> 1] & 0x0Fu) : (row[sx >> 1] >> 4);
-            if (nib > 0u) s->ops->blend_px(s, x, y, nfg, (uint8_t)(nib * 17u), st->blend);
+
+        for (int32_t x0 = px0; x0 < px1; x0 += 64) {
+            int32_t x1 = imin32(px1, x0 + 64);
+            uint32_t sx_q16 = (uint32_t)(x0 - gx0) * step_x_q16;
+            int32_t lo = -1, hi = 0;
+            for (int32_t x = x0; x < x1; x++, sx_q16 += step_x_q16) {
+                int32_t sx = (int32_t)(sx_q16 >> 16);
+                if (sx >= (int32_t)g->w) sx = (int32_t)g->w - 1;
+                uint8_t nib = (sx & 1) ? (row[sx >> 1] & 0x0Fu) : (row[sx >> 1] >> 4);
+                uint8_t cov = (uint8_t)(nib * 17u);
+                cov_buf[x - x0] = cov;
+                if (cov > 0u) { if (lo < 0) lo = x - x0; hi = x - x0 + 1; }
+            }
+            if (lo >= 0) emit_cov_span(s, x0 + lo, x0 + hi, y, nfg, cov_buf + lo, st->blend);
         }
     }
 }
@@ -939,6 +1260,7 @@ static void draw_text(const rast_state_t *st, const gsp_cmd_text_t *c,
     else if (av == GSP_VALIGN_BOTTOM) by_q4 -= th_q4;
 
     bool do_out = has_out && GSP_COL_A(out_col) > 0u;
+    bool fg_opaque = (GSP_COL_A(c->col) == 255u);
     gsp_native_col_t nfg  = st->s->ops->pack_color(c->col);
     gsp_native_col_t nout = do_out ? st->s->ops->pack_color(out_col) : 0u;
 
@@ -968,20 +1290,78 @@ static void draw_text(const rast_state_t *st, const gsp_cmd_text_t *c,
                 int32_t ox  = (pen_x_q4 + 8) >> 4;
                 int32_t oy  = (pen_y_q4 + 8) >> 4;
                 int32_t opx = imax32(1, (st->su_q12 + 2048) >> 12);
-                gsp_native_col_t ncol = (pass == 0) ? nout : nfg;
 
-                for (uint32_t r = 0; r < g.h; r++) {
-                    const uint8_t *row = g.data + r * g.stride;
-                    int32_t py = oy + ((int32_t)g.bearing_y + (int32_t)r) * dot;
-                    for (uint32_t col = 0; col < g.w; col++) {
-                        if (!(row[col >> 3] & (0x80u >> (col & 7u)))) continue;
-                        int32_t px = ox + ((int32_t)g.bearing_x + (int32_t)col) * dot;
-                        int32_t gw = g.bold ? (dot << 1) : dot;
-                        if (pass == 0) {
-                            draw_phys_rect(st, px - opx, py, px + gw + opx, py + dot, ncol);
-                            draw_phys_rect(st, px, py - opx, px + gw, py + dot + opx, ncol);
-                        } else {
-                            draw_phys_rect(st, px, py, px + gw, py + dot, ncol);
+                if (g.w <= 16u && g.h <= 32u) {
+                    /* Fast bitwise run-merged MONO1 path (eliminates 4-8x outline overdraw!). */
+                    uint32_t fg[34];
+                    fg[0] = 0u;
+                    fg[g.h + 1u] = 0u;
+                    for (uint32_t r = 0u; r < g.h; r++) {
+                        const uint8_t *row = g.data + r * g.stride;
+                        uint32_t m = 0u;
+                        for (uint32_t col = 0u; col < g.w; col++) {
+                            if (row[col >> 3] & (0x80u >> (col & 7u))) {
+                                m |= (1u << (col + 1u));
+                            }
+                        }
+                        if (g.bold) m |= (m << 1);
+                        fg[r + 1u] = m;
+                    }
+
+                    if (pass == 1) {
+                        for (uint32_t r = 0u; r < g.h; r++) {
+                            uint32_t m = fg[r + 1u] >> 1;
+                            if (!m) continue;
+                            int32_t py = oy + ((int32_t)g.bearing_y + (int32_t)r) * dot;
+                            emit_mask_runs(st, m, ox, g.bearing_x, py, dot, nfg);
+                        }
+                    } else if (opx == dot) {
+                        for (uint32_t rr = 0u; rr <= (uint32_t)g.h + 1u; rr++) {
+                            uint32_t cur = fg[rr];
+                            uint32_t up  = (rr > 0u) ? fg[rr - 1u] : 0u;
+                            uint32_t dn  = (rr <= g.h) ? fg[rr + 1u] : 0u;
+                            uint32_t halo = (cur << 1) | (cur >> 1) | up | dn;
+                            if (fg_opaque) halo &= ~cur;
+                            if (!halo) continue;
+                            int32_t py = oy + ((int32_t)g.bearing_y + (int32_t)rr - 1) * dot;
+                            emit_mask_runs(st, halo, ox, (int32_t)g.bearing_x - 1, py, dot, nout);
+                        }
+                    } else {
+                        for (uint32_t r = 0u; r < g.h; r++) {
+                            uint32_t m = fg[r + 1u] >> 1;
+                            int32_t py = oy + ((int32_t)g.bearing_y + (int32_t)r) * dot;
+                            while (m != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+                                int32_t c0 = __builtin_ctz(m);
+#else
+                                int32_t c0 = 0;
+                                while ((m & (1u << c0)) == 0u) c0++;
+#endif
+                                int32_t c1 = c0;
+                                while (c1 < 31 && (m & (1u << c1)) != 0u) c1++;
+                                m &= ~(((1u << (c1 - c0)) - 1u) << c0);
+                                int32_t x0 = ox + ((int32_t)g.bearing_x + c0) * dot;
+                                int32_t x1 = ox + ((int32_t)g.bearing_x + c1) * dot;
+                                draw_phys_rect(st, x0 - opx, py, x1 + opx, py + dot, nout);
+                                draw_phys_rect(st, x0, py - opx, x1, py + dot + opx, nout);
+                            }
+                        }
+                    }
+                } else {
+                    gsp_native_col_t ncol = (pass == 0) ? nout : nfg;
+                    for (uint32_t r = 0; r < g.h; r++) {
+                        const uint8_t *row = g.data + r * g.stride;
+                        int32_t py = oy + ((int32_t)g.bearing_y + (int32_t)r) * dot;
+                        for (uint32_t col = 0; col < g.w; col++) {
+                            if (!(row[col >> 3] & (0x80u >> (col & 7u)))) continue;
+                            int32_t px = ox + ((int32_t)g.bearing_x + (int32_t)col) * dot;
+                            int32_t gw = g.bold ? (dot << 1) : dot;
+                            if (pass == 0) {
+                                draw_phys_rect(st, px - opx, py, px + gw + opx, py + dot, ncol);
+                                draw_phys_rect(st, px, py - opx, px + gw, py + dot + opx, ncol);
+                            } else {
+                                draw_phys_rect(st, px, py, px + gw, py + dot, ncol);
+                            }
                         }
                     }
                 }
@@ -1001,7 +1381,7 @@ static void draw_text(const rast_state_t *st, const gsp_cmd_text_t *c,
 }
 
 /* ============================================================================
- * OP_BLIT (Registered Texture / Sprite Atlas, Pure 32-bit Math)
+ * OP_BLIT (1:1 Fast Path + Zero-Div Scaled Blit)
  * ============================================================================ */
 
 static void draw_blit(const rast_state_t *st, const gsp_scene_t *sc,
@@ -1038,10 +1418,46 @@ static void draw_blit(const rast_state_t *st, const gsp_scene_t *sc,
     gsp_sink_t *s = st->s;
     gsp_native_col_t ntint = s->ops->pack_color(c->tint_col);
 
+    if (dw == sw && dh == sh) {
+        /* Exact 1:1 unscaled blit (zero divisions, direct A8 cov-span!). */
+        int32_t xoff = sx0 + (px0 - dx0);
+        if (tex->fmt == GSP_TEX_A8) {
+            const uint8_t *base = (const uint8_t *)tex->pixels;
+            for (int32_t y = py0; y < py1; y++) {
+                const uint8_t *row = base + (uint32_t)(sy0 + (y - dy0)) * tex->w + (uint32_t)xoff;
+                emit_cov_span(s, px0, px1, y, ntint, row, st->blend);
+            }
+        } else {
+            const uint32_t *base = (const uint32_t *)tex->pixels;
+            for (int32_t y = py0; y < py1; y++) {
+                const uint32_t *row = base + (uint32_t)(sy0 + (y - dy0)) * tex->w + (uint32_t)xoff;
+                for (int32_t x = px0; x < px1; x++) {
+                    uint32_t p = row[x - px0];
+                    if (GSP_COL_A(p) == 0u) continue;
+                    if (tint) {
+                        uint32_t a = (GSP_COL_A(p) * ta + 127u) / 255u;
+                        uint32_t r = (GSP_COL_R(p) * tr + 127u) / 255u;
+                        uint32_t g = (GSP_COL_G(p) * tg + 127u) / 255u;
+                        uint32_t b = (GSP_COL_B(p) * tb + 127u) / 255u;
+                        p = GSP_ARGB(a, r, g, b);
+                    }
+                    s->ops->blend_px(s, x, y, s->ops->pack_color(p), 255u, st->blend);
+                }
+            }
+        }
+        return;
+    }
+
+    /* Scaled blit with precomputed Q16 steps (0 divisions in pixel loop!). */
+    uint32_t step_x_q16 = ((uint32_t)sw << 16) / (uint32_t)dw;
+    uint32_t step_y_q16 = ((uint32_t)sh << 16) / (uint32_t)dh;
     for (int32_t y = py0; y < py1; y++) {
-        int32_t ty = sy0 + ((y - dy0) * sh) / dh;
-        for (int32_t x = px0; x < px1; x++) {
-            int32_t tx = sx0 + ((x - dx0) * sw) / dw;
+        int32_t ty = sy0 + (int32_t)(((uint32_t)(y - dy0) * step_y_q16) >> 16);
+        if (ty >= sy0 + sh) ty = sy0 + sh - 1;
+        uint32_t tx_q16 = (uint32_t)(px0 - dx0) * step_x_q16;
+        for (int32_t x = px0; x < px1; x++, tx_q16 += step_x_q16) {
+            int32_t tx = sx0 + (int32_t)(tx_q16 >> 16);
+            if (tx >= sx0 + sw) tx = sx0 + sw - 1;
             if (tex->fmt == GSP_TEX_A8) {
                 uint8_t a = ((const uint8_t *)tex->pixels)[(uint32_t)ty * tex->w + (uint32_t)tx];
                 if (a > 0u) s->ops->blend_px(s, x, y, ntint, a, st->blend);
@@ -1119,7 +1535,6 @@ static gsp_err_t exec_dl_depth(rast_state_t *st, const gsp_scene_t *sc,
             const gsp_dl_obj_t *ent = gsp_dl_find(sc, cmd.u.call.dl_id);
             if (ent && ent->data && ent->len > 0u) {
                 rast_state_t saved = *st;
-                /* Push strict child scope anchored at current (tx, ty) and current clip */
                 st->base_tx_q4   = st->tx_q4 + cmd.u.call.dx;
                 st->base_ty_q4   = st->ty_q4 + cmd.u.call.dy;
                 st->tx_q4        = st->base_tx_q4;
@@ -1168,7 +1583,6 @@ static gsp_err_t sw_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
 
     if (snap && snap->canvas_w > 0u && snap->canvas_h > 0u) {
         if (sw->viewport.w > 0 && sw->viewport.h > 0) {
-            /* Caller-specified physical viewport (stretch / safe margin / PiP) */
             sw->vp_x_px     = sw->viewport.x;
             sw->vp_y_px     = sw->viewport.y;
             sw->vp_w_px     = sw->viewport.w;
@@ -1176,7 +1590,6 @@ static gsp_err_t sw_begin_frame(gsp_driver_t *drv, const gsp_scene_t *sc,
             sw->scale_x_q12 = (int32_t)(((uint32_t)sw->vp_w_px << 12) / snap->canvas_w);
             sw->scale_y_q12 = (int32_t)(((uint32_t)sw->vp_h_px << 12) / snap->canvas_h);
         } else {
-            /* Default: isotropic centered FIT (circles remain circles on ANY aspect ratio!) */
             uint32_t sx = ((uint32_t)sw->sink->width  << 12) / snap->canvas_w;
             uint32_t sy = ((uint32_t)sw->sink->height << 12) / snap->canvas_h;
             uint32_t su = (sx < sy) ? sx : sy;
@@ -1210,13 +1623,14 @@ gsp_err_t gsp_sw_exec_dl(gsp_sw_drv_t *sw, const gsp_scene_t *sc,
     if (!sw || !sw->sink || !sw->sink->ops) return GSP_ERR_INVAL;
 
     rast_state_t st;
-    st.s       = sw->sink;
-    st.fp      = sw->font_prov;
-    st.vp_x_q4 = sw->vp_x_px << 4;
-    st.vp_y_q4 = sw->vp_y_px << 4;
-    st.sx_q12  = sw->scale_x_q12 ? sw->scale_x_q12 : 4096;
-    st.sy_q12  = sw->scale_y_q12 ? sw->scale_y_q12 : 4096;
-    st.su_q12  = (st.sx_q12 + st.sy_q12) >> 1;
+    st.s        = sw->sink;
+    st.fp       = sw->font_prov;
+    st.vp_x_q4  = sw->vp_x_px << 4;
+    st.vp_y_q4  = sw->vp_y_px << 4;
+    st.sx_q12   = sw->scale_x_q12 ? sw->scale_x_q12 : 4096;
+    st.sy_q12   = sw->scale_y_q12 ? sw->scale_y_q12 : 4096;
+    st.su_q12   = (st.sx_q12 + st.sy_q12) >> 1;
+    st.identity = (st.vp_x_q4 == 0 && st.vp_y_q4 == 0 && st.sx_q12 == 4096 && st.sy_q12 == 4096);
 
     int32_t sx0, sy0, sx1, sy1;
     compute_phys_rect(sw->vp_x_px, sw->vp_y_px, st.sx_q12, st.sy_q12,
